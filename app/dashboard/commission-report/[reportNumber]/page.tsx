@@ -10,9 +10,9 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { SortableTableHead, sortData } from "@/components/ui/sortable-header"
-import { ArrowLeft, User, Calendar, Hash, FileText, PhilippinePeso, Users, Building2, MapPin } from "lucide-react"
+import { ArrowLeft, User, Calendar, Hash, FileText, PhilippinePeso, Users, Building2, MapPin, Plus, Pencil } from "lucide-react"
 import { Skeleton } from "@/components/ui/skeleton"
-import { AgentEditModal } from "@/components/agent-edit-modal";
+import { CommissionReportAgentModal } from "@/components/commission-report-agent-modal"
 import { logNotification } from "@/utils/logNotification"; // Adjust path as needed
 
 interface CommissionReport {
@@ -110,26 +110,51 @@ export default function CommissionReportViewer() {
   const [attachmentsModalOpen, setAttachmentsModalOpen] = useState(false);
 
   const [selectedAgent, setSelectedAgent] = useState<any>(null);
-  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [agentModalOpen, setAgentModalOpen] = useState(false);
+  const [agentModalMode, setAgentModalMode] = useState<"add" | "edit">("edit");
 
   const [profile, setProfile] = useState<any>(null);
 
+  const canManageAgents = ["super_admin", "admin", "secretary"].includes(
+    String(profile?.role || "").toLowerCase()
+  );
+
+  const handleAddAgentClick = () => {
+    if (!canManageAgents) return;
+    setSelectedAgent(null);
+    setAgentModalMode("add");
+    setAgentModalOpen(true);
+  };
+
   const handleAgentRowClick = (agent: any) => {
+    if (!canManageAgents) return;
     setSelectedAgent(agent);
-    setEditModalOpen(true);
+    setAgentModalMode("edit");
+    setAgentModalOpen(true);
   };
 
   const handleAgentModalClose = () => {
-    setEditModalOpen(false);
+    setAgentModalOpen(false);
     setSelectedAgent(null);
   };
 
-  const handleAgentSave = (updatedAgent: any) => {
-    // TODO: Save to backend here if needed
-    setAgentBreakdown((prev) =>
-      prev.map((a) => (a.uuid === updatedAgent.uuid ? { ...a, ...updatedAgent } : a))
-    );
-    setEditModalOpen(false);
+  const handleAgentSaved = (savedRow: any, mode: "add" | "edit") => {
+    if (mode === "add") {
+      setAgentBreakdown((prev) => [...prev, savedRow]);
+    } else {
+      setAgentBreakdown((prev) =>
+        prev.map((a) => (a.uuid === savedRow.uuid ? { ...a, ...savedRow } : a))
+      );
+    }
+    setReport((prev) => (prev ? { ...prev, updated_at: new Date().toISOString() } : prev));
+    setAgentModalOpen(false);
+    setSelectedAgent(null);
+  };
+
+  const handleAgentDeleted = (deletedUuid: string) => {
+    setAgentBreakdown((prev) => prev.filter((a) => a.uuid !== deletedUuid));
+    setReport((prev) => (prev ? { ...prev, updated_at: new Date().toISOString() } : prev));
+    setAgentModalOpen(false);
     setSelectedAgent(null);
   };
 
@@ -718,9 +743,9 @@ export default function CommissionReportViewer() {
     )
   }
 
-  const totalCommission = agentBreakdown.reduce((sum, agent) => sum + agent.comm, 0)
-  const totalNetCommission = agentBreakdown.reduce((sum, agent) => sum + agent.agent_net_comm, 0)
-  const totalSalesAmount = salesData.reduce((sum, sale) => sum + (sale.total_actual_amount || 0), 0)
+  const totalCommission = agentBreakdown.reduce((sum, agent) => sum + (Number(agent.comm) || 0), 0)
+  const totalNetCommission = agentBreakdown.reduce((sum, agent) => sum + (Number(agent.agent_net_comm) || 0), 0)
+  const totalSalesAmount = salesData.reduce((sum, sale) => sum + (Number(sale.total_actual_amount) || 0), 0)
 
   return (
     <div className="min-h-screen bg-white">
@@ -840,11 +865,21 @@ export default function CommissionReportViewer() {
 
         {/* Agent Breakdown */}
         <Card className="bg-white border-gray-200">
-          <CardHeader>
+          <CardHeader className="flex flex-row items-center justify-between gap-4 space-y-0">
             <CardTitle className="flex items-center gap-2 text-[#001f3f]">
               <Users className="h-5 w-5 text-[#3c8dbc]" />
               Commission Agent Breakdown
             </CardTitle>
+            {canManageAgents && (
+              <Button
+                size="sm"
+                onClick={handleAddAgentClick}
+                className="bg-[#3c8dbc] hover:bg-[#367fa9] text-white"
+              >
+                <Plus className="h-4 w-4 mr-1.5" />
+                Add Agent
+              </Button>
+            )}
           </CardHeader>
           <CardContent>
             <div className="overflow-x-auto">
@@ -860,12 +895,13 @@ export default function CommissionReportViewer() {
                     <SortableTableHead field="status" currentSort={agentSortField} direction={agentSortDirection} onSort={handleAgentSort} className="text-[#001f3f] font-semibold">Status</SortableTableHead>
                     <TableHead className="text-[#001f3f] font-semibold">Remarks (Secretary)</TableHead>
                     <TableHead className="text-[#001f3f] font-semibold">Remarks (Accounting)</TableHead>
+                    {canManageAgents && <TableHead className="text-[#001f3f] font-semibold text-right">Action</TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {sortedAgentBreakdown.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={9} className="text-center py-8 text-gray-400">
+                      <TableCell colSpan={canManageAgents ? 10 : 9} className="text-center py-8 text-gray-400">
                         No agent breakdown data found
                       </TableCell>
                     </TableRow>
@@ -873,8 +909,8 @@ export default function CommissionReportViewer() {
                     sortedAgentBreakdown.map((agent) => (
                       <TableRow
                         key={agent.uuid}
-                        className="border-gray-100 cursor-pointer hover:bg-blue-50"
-                        onClick={() => handleAgentRowClick(agent)}
+                        className={canManageAgents ? "border-gray-100 cursor-pointer hover:bg-blue-50" : "border-gray-100"}
+                        onClick={() => canManageAgents && handleAgentRowClick(agent)}
                       >
                         <TableCell className="font-medium text-gray-900">{agent.agent_name}</TableCell>
                         <TableCell className="text-gray-700">{agent.developer || "N/A"}</TableCell>
@@ -887,6 +923,23 @@ export default function CommissionReportViewer() {
                         <TableCell className="text-[#001f3f] font-medium">{agent.status}</TableCell>
                         <TableCell className="text-[#001f3f] font-medium">{agent.secretary_remarks}</TableCell>
                         <TableCell className="text-[#001f3f] font-medium">{agent.accounting_remarks}</TableCell>
+                        {canManageAgents && (
+                          <TableCell className="text-right">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-[#3c8dbc] hover:text-[#001f3f] hover:bg-blue-100"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleAgentRowClick(agent)
+                              }}
+                            >
+                              <Pencil className="h-3.5 w-3.5 mr-1" />
+                              Edit
+                            </Button>
+                          </TableCell>
+                        )}
                       </TableRow>
                     ))
                   )}
@@ -968,13 +1021,26 @@ export default function CommissionReportViewer() {
           </CardContent>
         </Card>
       </div>
-      <AgentEditModal
-        open={editModalOpen}
-        agent={selectedAgent}
-        onClose={handleAgentModalClose}
-        onSave={handleAgentSave}
-        authUserId={authUserId ?? ""}
-      />
+      {canManageAgents && (
+        <CommissionReportAgentModal
+          open={agentModalOpen}
+          mode={agentModalMode}
+          agent={selectedAgent}
+          reportUuid={report.uuid}
+          reportNumber={report.report_number}
+          salesOptions={salesData.map((s) => ({
+            id: s.id,
+            name: s.name,
+            invoice_number: s.invoice_number,
+            total_actual_amount: s.total_actual_amount,
+            tax_type: s.tax_type,
+          }))}
+          profile={profile}
+          onClose={handleAgentModalClose}
+          onSaved={handleAgentSaved}
+          onDeleted={handleAgentDeleted}
+        />
+      )}
     </div>
   )
 }
