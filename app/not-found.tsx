@@ -47,9 +47,8 @@ export default function NotFound() {
           </h1>
 
           <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
-            Our accounting &amp; IT buddy couldn&apos;t balance this route — the page you&apos;re
-            looking for may have moved or doesn&apos;t exist. Please contact your system
-            administrator if you think this is a mistake.
+            The page you&apos;re looking for may have moved or doesn&apos;t exist. Please contact
+            your system administrator if you think this is a mistake.
           </p>
         </div>
 
