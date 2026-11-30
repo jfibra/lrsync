@@ -30,6 +30,7 @@ import {
   FileCheck2,
   FolderOpen,
   Plug,
+  Mail,
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -110,6 +111,37 @@ export function DashboardHeader() {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = React.useState(false)
   const [notifications, setNotifications] = useState<any[]>([])
   const [loadingNotifications, setLoadingNotifications] = useState(false)
+  const [hasWebmailAccess, setHasWebmailAccess] = useState(false)
+
+  useEffect(() => {
+    if (authLoading || !user?.id) {
+      setHasWebmailAccess(false)
+      return
+    }
+    let cancelled = false
+    const checkWebmail = async () => {
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession()
+        const headers: Record<string, string> = {}
+        if (session?.access_token) {
+          headers.Authorization = `Bearer ${session.access_token}`
+        }
+        const res = await fetch("/api/webmail/access", { headers })
+        const data = await res.json().catch(() => ({}))
+        if (!cancelled) {
+          setHasWebmailAccess(Boolean(data?.allowed))
+        }
+      } catch {
+        if (!cancelled) setHasWebmailAccess(false)
+      }
+    }
+    checkWebmail()
+    return () => {
+      cancelled = true
+    }
+  }, [authLoading, user?.id])
 
   const handleSignOut = async () => {
     await supabase.auth.signOut()
@@ -499,8 +531,25 @@ export function DashboardHeader() {
             })}
           </nav>
 
-          {/* Right: Notifications, User Menu & Mobile Drawer Trigger */}
+          {/* Right: Webmail, Notifications, User Menu & Mobile Drawer Trigger */}
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            {/* Hostinger Webmail (Only visible to accounts with configured Hostinger SMTP/IMAP) */}
+            {!authLoading && user && hasWebmailAccess && (
+              <Link
+                href="/dashboard/webmail"
+                title="Hostinger Webmail"
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors border",
+                  pathname?.startsWith("/dashboard/webmail")
+                    ? "bg-[#3c8dbc] text-white border-[#3c8dbc] shadow-sm"
+                    : "bg-white/10 text-white border-white/15 hover:bg-white/20"
+                )}
+              >
+                <Mail className="h-4 w-4 text-sky-300" />
+                <span className="hidden sm:inline">Webmail</span>
+              </Link>
+            )}
+
             {/* Notification Bell */}
             {!authLoading && user && profile && (profile.role === "super_admin" || profile.role === "admin") && (
               <DropdownMenu>
