@@ -2,7 +2,7 @@
 
 import type React from "react"
 import { useAuth } from "@/contexts/auth-context"
-import { useRouter } from "next/navigation"
+import { usePathname, useRouter } from "next/navigation"
 import { useEffect, useState } from "react"
 import type { UserRole } from "@/types/auth"
 
@@ -13,16 +13,15 @@ interface ProtectedRouteProps {
 }
 
 export function ProtectedRoute({ children, allowedRoles, redirectTo = "/login" }: ProtectedRouteProps) {
-  const { user, profile, loading } = useAuth()
+  const { user, profile, loading, refreshProfile } = useAuth()
   const router = useRouter()
+  const pathname = usePathname()
   const [timeoutReached, setTimeoutReached] = useState(false)
 
   useEffect(() => {
-    // Set a timeout to prevent infinite loading
     const timeout = setTimeout(() => {
-      console.log("ProtectedRoute timeout reached")
       setTimeoutReached(true)
-    }, 10000) // 10 second timeout
+    }, 10000)
 
     return () => clearTimeout(timeout)
   }, [])
@@ -30,36 +29,42 @@ export function ProtectedRoute({ children, allowedRoles, redirectTo = "/login" }
   useEffect(() => {
     if (timeoutReached || !loading) {
       if (!user) {
-        console.log("ProtectedRoute: No user, redirecting to", redirectTo)
-        router.push(redirectTo)
+        const search = typeof window !== "undefined" ? window.location.search : ""
+        const currentUrl = `${pathname || ""}${search}`
+        const isSafeNext =
+          currentUrl.startsWith("/") &&
+          !currentUrl.startsWith("//") &&
+          !currentUrl.startsWith("/login")
+        const target =
+          redirectTo === "/login" && isSafeNext
+            ? `/login?next=${encodeURIComponent(currentUrl)}`
+            : redirectTo
+        router.replace(target)
         return
       }
 
       if (!profile) {
-        console.log("ProtectedRoute: No profile, redirecting to login")
-        router.push("/login")
+        // User is authenticated; don't bounce to /login (prevents refresh redirect loops)
         return
       }
 
       if (allowedRoles && !allowedRoles.includes(profile.role)) {
-        console.log("ProtectedRoute: Role not allowed, redirecting based on role")
-        // Redirect based on user role
         switch (profile.role) {
           case "super_admin":
-            router.push("/dashboard/super-admin")
+            router.replace("/dashboard/super-admin")
             break
           case "admin":
-            router.push("/dashboard/admin")
+            router.replace("/dashboard/admin")
             break
           case "secretary":
-            router.push("/dashboard/secretary")
+            router.replace("/dashboard/secretary")
             break
           default:
-            router.push("/login")
+            router.replace("/login")
         }
       }
     }
-  }, [user, profile, loading, allowedRoles, router, redirectTo, timeoutReached])
+  }, [user, profile, loading, allowedRoles, router, redirectTo, timeoutReached, pathname])
 
   if (timeoutReached && !user) {
     return (
@@ -68,7 +73,7 @@ export function ProtectedRoute({ children, allowedRoles, redirectTo = "/login" }
           <h2 className="text-2xl font-bold text-gray-900 mb-4">Session Timeout</h2>
           <p className="text-gray-600 mb-4">Please sign in to continue.</p>
           <button
-            onClick={() => router.push("/login")}
+            onClick={() => router.replace("/login")}
             className="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700"
           >
             Go to Login
@@ -82,8 +87,8 @@ export function ProtectedRoute({ children, allowedRoles, redirectTo = "/login" }
     return (
       <div className="min-h-screen flex items-center justify-center">
         <div className="text-center">
-          <div className="animate-spin rounded-full h-32 w-32 border-b-2 border-blue-600 mb-4"></div>
-          <p className="text-gray-600">Verifying access...</p>
+          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-[#001f3f] mx-auto mb-3"></div>
+          <p className="text-sm text-gray-600">Loading...</p>
         </div>
       </div>
     )
@@ -96,16 +101,23 @@ export function ProtectedRoute({ children, allowedRoles, redirectTo = "/login" }
   if (!profile) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-50">
-        <div className="text-center">
-          <h2 className="text-2xl font-bold text-gray-900 mb-4">Profile Setup Required</h2>
-          <p className="text-gray-600 mb-4">Your profile needs to be set up by an administrator.</p>
-          <p className="text-gray-600">Please contact support for assistance.</p>
-          <button
-            onClick={() => router.push("/login")}
-            className="mt-4 bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700"
-          >
-            Back to Login
-          </button>
+        <div className="text-center space-y-3">
+          <h2 className="text-xl font-bold text-gray-900">Unable to load user profile</h2>
+          <p className="text-sm text-gray-600">Please retry or sign in again.</p>
+          <div className="flex items-center justify-center gap-3">
+            <button
+              onClick={() => refreshProfile()}
+              className="bg-[#001f3f] text-white px-4 py-2 rounded hover:bg-[#003366] text-sm"
+            >
+              Retry
+            </button>
+            <button
+              onClick={() => router.replace("/login")}
+              className="border border-gray-300 text-gray-700 px-4 py-2 rounded hover:bg-gray-100 text-sm"
+            >
+              Back to Login
+            </button>
+          </div>
         </div>
       </div>
     )

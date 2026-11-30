@@ -53,22 +53,33 @@ export default function LoginPage() {
       });
       hasLogged.current = true;
 
-      // Redirect based on role
+      // Redirect back to requested page if present, otherwise based on role
+      const nextParam = searchParams.get("next");
+      if (
+        nextParam &&
+        nextParam.startsWith("/") &&
+        !nextParam.startsWith("//") &&
+        !nextParam.startsWith("/login")
+      ) {
+        router.replace(nextParam);
+        return;
+      }
+
       switch (profile.role) {
         case "super_admin":
-          router.push("/dashboard/super-admin");
+          router.replace("/dashboard/super-admin");
           break;
         case "admin":
-          router.push("/dashboard/admin");
+          router.replace("/dashboard/admin");
           break;
         case "secretary":
-          router.push("/dashboard/secretary");
+          router.replace("/dashboard/secretary");
           break;
         default:
-          router.push("/dashboard");
+          router.replace("/dashboard");
       }
     }
-  }, [user, profile, loading, router, supabase]);
+  }, [user, profile, loading, router, searchParams, supabase]);
 
   // Handle magic link authentication on page load
   useEffect(() => {

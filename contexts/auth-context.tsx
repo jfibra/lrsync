@@ -1,7 +1,7 @@
 "use client"
 
 import type React from "react"
-import { createContext, useContext, useEffect, useState } from "react"
+import { createContext, useContext, useEffect, useRef, useState } from "react"
 import type { User } from "@supabase/supabase-js"
 import { supabase } from "@/lib/supabase/client"
 import type { UserProfile } from "@/types/auth"
@@ -17,27 +17,65 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
 
+const PROFILE_CACHE_KEY = "lrsync_cached_profile_v1"
+
+function readCachedProfile(authUserId: string): UserProfile | null {
+  if (typeof window === "undefined") return null
+  try {
+    const raw = window.sessionStorage.getItem(PROFILE_CACHE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed && parsed.auth_user_id === authUserId) {
+      return parsed as UserProfile
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null
+}
+
+function writeCachedProfile(profile: UserProfile | null) {
+  if (typeof window === "undefined") return
+  try {
+    if (profile) {
+      window.sessionStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(profile))
+    } else {
+      window.sessionStorage.removeItem(PROFILE_CACHE_KEY)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [profile, setProfile] = useState<UserProfile | null>(null)
   const [loading, setLoading] = useState(true)
-  const [initialized, setInitialized] = useState(false)
+  const initializedRef = useRef(false)
+  const profileRef = useRef<UserProfile | null>(null)
 
-  const fetchProfile = async (authUserId: string) => {
+  const updateProfileState = (nextProfile: UserProfile | null) => {
+    profileRef.current = nextProfile
+    setProfile(nextProfile)
+    writeCachedProfile(nextProfile)
+  }
+
+  const fetchProfile = async (authUserId: string): Promise<UserProfile | null> => {
     try {
-      console.log("Fetching profile for auth user:", authUserId)
-      const { data, error } = await supabase.from("user_profiles").select("*").eq("auth_user_id", authUserId).single()
+      const { data, error } = await supabase
+        .from("user_profiles")
+        .select("*")
+        .eq("auth_user_id", authUserId)
+        .single()
 
       if (error) {
         if (error.code === "PGRST116") {
-          console.log("No profile found for auth user:", authUserId)
           return null
         }
         console.error("Error fetching profile:", error)
         return null
       }
 
-      console.log("Profile fetched successfully:", data)
       return data as UserProfile
     } catch (error) {
       console.error("Error fetching profile:", error)
@@ -47,92 +85,80 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshProfile = async () => {
     try {
-      console.log("Refreshing profile...")
       const {
         data: { user: authUser },
       } = await supabase.auth.getUser()
 
       if (authUser) {
-        console.log("Auth user found:", authUser.email)
         setUser(authUser)
         const userProfile = await fetchProfile(authUser.id)
-        setProfile(userProfile)
+        if (userProfile) {
+          updateProfileState(userProfile)
+        }
       } else {
-        console.log("No auth user found")
         setUser(null)
-        setProfile(null)
+        updateProfileState(null)
       }
     } catch (error) {
       console.error("Error refreshing profile:", error)
-      setUser(null)
-      setProfile(null)
     }
   }
 
   useEffect(() => {
     let mounted = true
-    let timeoutId: NodeJS.Timeout
 
-    // Set a maximum timeout for initialization
+    // Safety fallback so UI never hangs indefinitely if network is completely down
     const initTimeout = setTimeout(() => {
-      if (mounted && !initialized) {
-        console.log("Auth initialization timeout - setting loading to false")
+      if (mounted && !initializedRef.current) {
+        initializedRef.current = true
         setLoading(false)
-        setInitialized(true)
       }
-    }, 5000) // 5 second timeout
+    }, 10000)
 
-    // Get initial session
     const getInitialSession = async () => {
       try {
-        console.log("Getting initial session...")
-
-        // Add a timeout to the session request
-        const sessionPromise = supabase.auth.getSession()
-        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("Session timeout")), 3000))
-
         const {
           data: { session },
-        } = (await Promise.race([sessionPromise, timeoutPromise])) as any
+        } = await supabase.auth.getSession()
 
         if (!mounted) return
 
         if (session?.user) {
-          console.log("Initial session found for:", session.user.email)
           setUser(session.user)
 
-          // Try to fetch profile with timeout
-          try {
-            const profilePromise = fetchProfile(session.user.id)
-            const profileTimeoutPromise = new Promise((_, reject) =>
-              setTimeout(() => reject(new Error("Profile fetch timeout")), 2000),
-            )
+          // Immediately hydrate from sessionStorage so page refresh renders without flicker
+          const cached = readCachedProfile(session.user.id)
+          if (cached) {
+            profileRef.current = cached
+            setProfile(cached)
+            initializedRef.current = true
+            setLoading(false)
+            clearTimeout(initTimeout)
 
-            const userProfile = (await Promise.race([profilePromise, profileTimeoutPromise])) as UserProfile | null
+            // Refresh profile silently in background
+            fetchProfile(session.user.id).then((fresh) => {
+              if (mounted && fresh) {
+                updateProfileState(fresh)
+              }
+            })
+            return
+          }
 
-            if (mounted) {
-              setProfile(userProfile)
-            }
-          } catch (profileError) {
-            console.error("Profile fetch failed:", profileError)
-            // Continue without profile - user can still access login
+          // No cache yet — wait for profile BEFORE setting loading = false
+          const userProfile = await fetchProfile(session.user.id)
+          if (mounted) {
+            updateProfileState(userProfile)
           }
         } else {
-          console.log("No initial session found")
           setUser(null)
-          setProfile(null)
+          updateProfileState(null)
         }
       } catch (error) {
         console.error("Error getting initial session:", error)
-        // Don't block the app if session fetch fails
-        if (mounted) {
-          setUser(null)
-          setProfile(null)
-        }
       } finally {
         if (mounted) {
+          initializedRef.current = true
           setLoading(false)
-          setInitialized(true)
           clearTimeout(initTimeout)
         }
       }
@@ -140,56 +166,62 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     getInitialSession()
 
-    // Listen for auth changes
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange(async (event, session) => {
-      console.log("Auth state changed:", event, session?.user?.email)
-
       if (!mounted) return
 
-      // Clear any existing timeout when auth state changes
-      clearTimeout(timeoutId)
-
-      if (session?.user) {
-        setUser(session.user)
-
-        // Fetch profile with timeout
-        timeoutId = setTimeout(async () => {
-          try {
-            const userProfile = await fetchProfile(session.user.id)
-            if (mounted) {
-              setProfile(userProfile)
-            }
-          } catch (error) {
-            console.error("Profile fetch failed in auth change:", error)
-          }
-        }, 100) // Small delay to batch updates
-      } else {
-        setUser(null)
-        setProfile(null)
+      // INITIAL_SESSION is already handled deterministically by getInitialSession above
+      if (event === "INITIAL_SESSION") {
+        return
       }
 
-      if (mounted && !initialized) {
+      if (event === "SIGNED_OUT" || !session?.user) {
+        setUser(null)
+        updateProfileState(null)
+        if (!initializedRef.current) {
+          initializedRef.current = true
+          setLoading(false)
+        }
+        return
+      }
+
+      // SIGNED_IN, TOKEN_REFRESHED, USER_UPDATED
+      setUser(session.user)
+
+      // Keep existing profile visible while refreshing in background if same user
+      const sameUserCached =
+        profileRef.current?.auth_user_id === session.user.id
+          ? profileRef.current
+          : readCachedProfile(session.user.id)
+
+      if (sameUserCached) {
+        profileRef.current = sameUserCached
+        setProfile(sameUserCached)
+      }
+
+      const freshProfile = await fetchProfile(session.user.id)
+      if (mounted && freshProfile) {
+        updateProfileState(freshProfile)
+      }
+
+      if (mounted && !initializedRef.current) {
+        initializedRef.current = true
         setLoading(false)
-        setInitialized(true)
       }
     })
 
     return () => {
       mounted = false
       clearTimeout(initTimeout)
-      clearTimeout(timeoutId)
       subscription.unsubscribe()
     }
-  }, [initialized])
+  }, [])
 
   const signIn = async (email: string, password: string) => {
     try {
       setLoading(true)
-      console.log("Attempting sign in for:", email)
 
-      // Sign in with Supabase auth
       const { data, error } = await supabase.auth.signInWithPassword({
         email,
         password,
@@ -200,12 +232,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { error: error.message }
       }
 
-      console.log("Sign in successful for:", email)
-
-      // Update last login time if profile exists
       if (data.user) {
+        setUser(data.user)
         const userProfile = await fetchProfile(data.user.id)
         if (userProfile) {
+          updateProfileState(userProfile)
           await supabase
             .from("user_profiles")
             .update({ last_login_at: new Date().toISOString() })
@@ -223,11 +254,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   const signOut = async () => {
-    console.log("Signing out...")
     await supabase.auth.signOut()
     setUser(null)
-    setProfile(null)
-    setInitialized(false)
+    updateProfileState(null)
   }
 
   return (
