@@ -106,14 +106,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let mounted = true
+    let deferredTimer: ReturnType<typeof setTimeout> | null = null
 
-    // Safety fallback so UI never hangs indefinitely if network is completely down
+    // Safety fallback so UI never hangs indefinitely
     const initTimeout = setTimeout(() => {
       if (mounted && !initializedRef.current) {
         initializedRef.current = true
         setLoading(false)
       }
-    }, 10000)
+    }, 8000)
 
     const getInitialSession = async () => {
       try {
@@ -126,7 +127,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (session?.user) {
           setUser(session.user)
 
-          // Immediately hydrate from sessionStorage so page refresh renders without flicker
+          // Hydrate cached profile immediately for zero-flicker refresh
           const cached = readCachedProfile(session.user.id)
           if (cached) {
             profileRef.current = cached
@@ -144,7 +145,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             return
           }
 
-          // No cache yet — wait for profile BEFORE setting loading = false
+          // No cache yet — fetch profile before ending loading state
           const userProfile = await fetchProfile(session.user.id)
           if (mounted) {
             updateProfileState(userProfile)
@@ -166,14 +167,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     getInitialSession()
 
+    // IMPORTANT: Never await supabase.from(...) synchronously inside onAuthStateChange!
+    // Supabase JS v2 holds an internal auth lock during onAuthStateChange callbacks;
+    // awaiting a DB query inside it deadlocks all subsequent Supabase queries on the page.
+    // Defer DB profile fetches with setTimeout(..., 0) so the auth lock is released first.
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (event, session) => {
+    } = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return
 
-      // INITIAL_SESSION is already handled deterministically by getInitialSession above
       if (event === "INITIAL_SESSION") {
         return
+      }
+
+      if (deferredTimer) {
+        clearTimeout(deferredTimer)
+        deferredTimer = null
       }
 
       if (event === "SIGNED_OUT" || !session?.user) {
@@ -187,33 +196,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       // SIGNED_IN, TOKEN_REFRESHED, USER_UPDATED
-      setUser(session.user)
+      const authedUser = session.user
+      setUser(authedUser)
 
-      // Keep existing profile visible while refreshing in background if same user
       const sameUserCached =
-        profileRef.current?.auth_user_id === session.user.id
+        profileRef.current?.auth_user_id === authedUser.id
           ? profileRef.current
-          : readCachedProfile(session.user.id)
+          : readCachedProfile(authedUser.id)
 
       if (sameUserCached) {
         profileRef.current = sameUserCached
         setProfile(sameUserCached)
       }
 
-      const freshProfile = await fetchProfile(session.user.id)
-      if (mounted && freshProfile) {
-        updateProfileState(freshProfile)
-      }
-
-      if (mounted && !initializedRef.current) {
-        initializedRef.current = true
-        setLoading(false)
-      }
+      deferredTimer = setTimeout(async () => {
+        const freshProfile = await fetchProfile(authedUser.id)
+        if (!mounted) return
+        if (freshProfile) {
+          updateProfileState(freshProfile)
+        }
+        if (!initializedRef.current) {
+          initializedRef.current = true
+          setLoading(false)
+        }
+      }, 0)
     })
 
     return () => {
       mounted = false
       clearTimeout(initTimeout)
+      if (deferredTimer) clearTimeout(deferredTimer)
       subscription.unsubscribe()
     }
   }, [])
