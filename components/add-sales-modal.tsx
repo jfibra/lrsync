@@ -525,34 +525,6 @@ export function AddSalesModal({ onSalesAdded }: AddSalesModalProps) {
         fileMeta[upload.id] = upload.uploadedUrls;
       }
     });
-    // Log notification/audit entry for all roles after successful sales record creation
-    try {
-      await logNotification(supabase, {
-        action: "add_sales_record",
-        description: `Sales record added for TIN ${formData.tin} by ${user?.user_metadata?.role || "unknown role"}`,
-        ip_address: null,
-        location: null,
-        meta: JSON.stringify({
-          user_id: user.id,
-          role: user?.user_metadata?.role || "unknown",
-          tin: formData.tin,
-          name: formData.name,
-          tax_month: taxMonth,
-          invoice_number: formData.invoice_number,
-          sale_type: formData.sale_type,
-          gross_taxable: formData.gross_taxable,
-          total_actual_amount: formData.total_actual_amount,
-          file_attachments: fileMeta,
-        }),
-        user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
-        user_email: profile?.email || "",
-        user_name: profile?.full_name || profile?.first_name || profile?.id || "Unknown",
-        user_uuid: profile?.id || "",
-      });
-    } catch (logError) {
-      console.error("Error logging notification:", logError);
-      // Do not block user on logging failure
-    }
     try {
       // Get or create taxpayer listing
       const taxpayerListingId = await getOrCreateTaxpayerListing({
@@ -604,9 +576,54 @@ export function AddSalesModal({ onSalesAdded }: AddSalesModalProps) {
           fileArrays.deposit_slip.length > 0 ? fileArrays.deposit_slip : null,
       };
 
-      const { error } = await supabase.from("sales").insert([salesData]);
+      const { data: insertedSale, error } = await supabase
+        .from("sales")
+        .insert([salesData])
+        .select("id")
+        .single();
 
       if (error) throw error;
+
+      // Log notification/audit entry after successful sales record creation
+      try {
+        const resolvedRole = profile?.role || user?.user_metadata?.role || "unknown";
+        const roleLabel = resolvedRole
+          .replace(/_/g, " ")
+          .replace(/\b\w/g, (c: string) => c.toUpperCase());
+        const actorName =
+          profile?.full_name ||
+          profile?.first_name ||
+          user?.email ||
+          profile?.id ||
+          "Unknown";
+
+        await logNotification(supabase, {
+          action: "add_sales_record",
+          description: `Sales record added for TIN ${formData.tin} by ${actorName} (${roleLabel})`,
+          ip_address: null,
+          location: null,
+          meta: JSON.stringify({
+            sale_id: insertedSale?.id || null,
+            user_id: user.id,
+            role: resolvedRole,
+            tin: formData.tin,
+            name: formData.name,
+            tax_month: taxMonth,
+            invoice_number: formData.invoice_number,
+            sale_type: formData.sale_type,
+            gross_taxable: formData.gross_taxable,
+            total_actual_amount: formData.total_actual_amount,
+            file_attachments: fileMeta,
+          }),
+          user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
+          user_email: profile?.email || user?.email || "",
+          user_name: actorName,
+          user_uuid: profile?.id || user.id,
+        });
+      } catch (logError) {
+        console.error("Error logging notification:", logError);
+        // Do not block user on logging failure
+      }
 
       // Reset form
       setFormData({

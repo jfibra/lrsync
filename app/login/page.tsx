@@ -117,7 +117,7 @@ export default function LoginPage() {
                 meta: JSON.stringify({
                   user_id: data.user.id,
                   email: data.user.email,
-                  role: data.user.user_metadata?.role || "unknown",
+                  role: profile?.role || data.user.user_metadata?.role || "unknown",
                   method: "magic_link",
                 }),
                 user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
