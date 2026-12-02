@@ -453,9 +453,10 @@ export default function AdminSalesPage() {
   };
 
   // Format TIN display - add dash after every 3 digits
-  const formatTin = (tin: string) => {
-    const digits = tin.replace(/\D/g, "");
-    return digits.replace(/(\d{3})(?=\d)/g, "$1-");
+  const formatTin = (tin?: string | null) => {
+    if (!tin) return "N/A";
+    const digits = String(tin).replace(/\D/g, "");
+    return digits ? digits.replace(/(\d{3})(?=\d)/g, "$1-") : String(tin);
   };
 
   // Get tax type badge color
