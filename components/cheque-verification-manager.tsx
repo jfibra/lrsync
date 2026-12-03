@@ -1580,7 +1580,7 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
                       )}
                       <div>
                         <span className="font-semibold">Amount:</span>{" "}
-                        {formatCurrency(deleteTx.commission_amount)}
+                        {formatPHP(deleteTx.commission_amount)}
                       </div>
                       <div>
                         <span className="font-semibold">Status:</span>{" "}
