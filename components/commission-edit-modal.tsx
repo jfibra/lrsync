@@ -8,11 +8,16 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Badge } from "@/components/ui/badge"
-import { Loader2, Search, Plus, Save } from "lucide-react"
+import { Loader2, Search, Plus, Save, Paperclip } from "lucide-react"
 import { format } from "date-fns"
 import { toast, Toaster } from "sonner"
 import { createClient } from "@/lib/supabase/client"
 import { useAuth } from "@/contexts/auth-context"
+import {
+  AgentAttachmentsModal,
+  parseCommissionAttachments,
+  type CommissionAttachmentItem,
+} from "@/components/commission-attachments-modals"
 
 interface CommissionEditModalProps {
   isOpen: boolean
@@ -115,6 +120,7 @@ interface CommissionRecord {
   tlBdoAccount?: string
   remarks?: string
   type?: "COMM" | "INCENTIVES" | "COMM & INCENTIVES"
+  attachments?: any
 }
 
 export function CommissionEditModal({ isOpen, onClose, reportData, userArea, userFullName }: CommissionEditModalProps) {
@@ -132,6 +138,14 @@ export function CommissionEditModal({ isOpen, onClose, reportData, userArea, use
   const [isSearching, setIsSearching] = useState(false)
   const [commissionRecords, setCommissionRecords] = useState<Record<string, CommissionRecord[]>>({})
   const [isLoadingExistingData, setIsLoadingExistingData] = useState(false)
+  const [selectedAgentForAttachments, setSelectedAgentForAttachments] = useState<{
+    uuid: string
+    agent_name: string
+    developer?: string
+    client?: string
+    attachments?: any
+  } | null>(null)
+  const [agentAttachmentsOpen, setAgentAttachmentsOpen] = useState(false)
 
   const { profile } = useAuth()
   const supabase = createClient()
@@ -247,6 +261,7 @@ export function CommissionEditModal({ isOpen, onClose, reportData, userArea, use
           tlBdoAccount: item.tl_bdo_account || "",
           remarks: item.secretary_remarks || "",
           type: (item.comm_type as "COMM" | "INCENTIVES" | "COMM & INCENTIVES") || "COMM",
+          attachments: item.attachments || [],
         }))
 
         setCommissionRecords(groupedRecords)
@@ -862,6 +877,7 @@ export function CommissionEditModal({ isOpen, onClose, reportData, userArea, use
                             TL NET COMM
                           </TableHead>
                           <TableHead className="font-semibold text-[#ee3433] text-center">Remarks</TableHead>
+                          <TableHead className="font-semibold text-[#001f3f] text-center">Attachments</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody className="bg-white">
@@ -1277,6 +1293,42 @@ export function CommissionEditModal({ isOpen, onClose, reportData, userArea, use
                                   placeholder="Remarks"
                                 />
                               </TableCell>
+                              <TableCell className="text-center">
+                                {record.uuid ? (
+                                  (() => {
+                                    const files = parseCommissionAttachments(record.attachments)
+                                    return (
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        className={`h-7 px-2 text-xs whitespace-nowrap ${
+                                          files.length > 0
+                                            ? "border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold"
+                                            : "border-gray-300 bg-white text-gray-600 hover:bg-blue-50 hover:text-blue-700"
+                                        }`}
+                                        onClick={() => {
+                                          setSelectedAgentForAttachments({
+                                            uuid: record.uuid!,
+                                            agent_name: record.agentName || "Agent",
+                                            developer: record.developer,
+                                            client: record.client,
+                                            attachments: record.attachments,
+                                          })
+                                          setAgentAttachmentsOpen(true)
+                                        }}
+                                      >
+                                        <Paperclip className="h-3.5 w-3.5 mr-1" />
+                                        {files.length > 0 ? `${files.length} file${files.length > 1 ? "s" : ""}` : "Attach"}
+                                      </Button>
+                                    )
+                                  })()
+                                ) : (
+                                  <span className="text-[11px] text-gray-400 italic whitespace-nowrap">
+                                    Save first
+                                  </span>
+                                )}
+                              </TableCell>
                               {/* Hidden fields */}
                               <input
                                 type="hidden"
@@ -1334,6 +1386,33 @@ export function CommissionEditModal({ isOpen, onClose, reportData, userArea, use
           </Button>
         </div>
       </DialogContent>
+      <AgentAttachmentsModal
+        open={agentAttachmentsOpen}
+        onClose={() => {
+          setAgentAttachmentsOpen(false)
+          setSelectedAgentForAttachments(null)
+        }}
+        reportNumber={reportData?.report_number || ""}
+        assignedArea={userArea || profile?.assigned_area || "Unknown"}
+        agent={selectedAgentForAttachments}
+        profile={profile}
+        canUpload={true}
+        canDelete={true}
+        onUpdated={(agentUuid, updatedList: CommissionAttachmentItem[]) => {
+          setCommissionRecords((prev) => {
+            const next: Record<string, CommissionRecord[]> = {}
+            for (const key of Object.keys(prev)) {
+              next[key] = prev[key].map((rec) =>
+                rec.uuid === agentUuid ? { ...rec, attachments: updatedList } : rec
+              )
+            }
+            return next
+          })
+          setSelectedAgentForAttachments((prev) =>
+            prev && prev.uuid === agentUuid ? { ...prev, attachments: updatedList } : prev
+          )
+        }}
+      />
     </Dialog>
   )
 }

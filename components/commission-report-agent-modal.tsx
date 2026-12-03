@@ -20,12 +20,24 @@ import {
   Sparkles,
   Users,
   ShieldCheck,
+  Paperclip,
+  Upload,
+  X,
+  ExternalLink,
 } from "lucide-react"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase/client"
 import { useLrappMemberLookup } from "@/hooks/use-lrapp-member-lookup"
 import { MemberTeamBadge } from "@/components/member-team-badge"
 import { logNotification } from "@/utils/logNotification"
+import {
+  COMMISSION_ATTACHMENT_CATEGORIES,
+  getCategoryBadgeClass,
+  getCommissionAttachmentCategoryLabel,
+  parseCommissionAttachments,
+  type CommissionAttachmentItem,
+} from "@/components/commission-attachments-modals"
+import { ATTACHMENT_ACCEPT, isSupportedAttachmentFile } from "@/lib/attachment-types"
 import {
   CALCULATION_TYPES,
   COMMISSION_TYPES,
@@ -246,6 +258,9 @@ export function CommissionReportAgentModal({
       setTeamLeaderName(agent.team_leader_name || null)
       setSubteamName(agent.subteam_name || null)
       setUnitManagerName(agent.unit_manager_name || null)
+      setExistingAttachments(parseCommissionAttachments(agent.attachments))
+      setQueuedFiles([])
+      setAttachmentError(null)
     } else {
       // Add mode defaults
       const defaultSale = salesOptions.length === 1 ? salesOptions[0] : salesOptions[0] || null
@@ -290,8 +305,69 @@ export function CommissionReportAgentModal({
       setTeamLeaderName(null)
       setSubteamName(null)
       setUnitManagerName(null)
+      setExistingAttachments([])
+      setQueuedFiles([])
+      setAttachmentError(null)
     }
   }, [open, mode, agent, salesOptions])
+
+  const [existingAttachments, setExistingAttachments] = useState<CommissionAttachmentItem[]>([])
+  const [queuedFiles, setQueuedFiles] = useState<Array<{ file: File; category: string }>>([])
+  const [uploadCategory, setUploadCategory] = useState<string>("proof_of_transfer")
+  const [attachmentError, setAttachmentError] = useState<string | null>(null)
+
+  const handleQueueFiles = (files: File[]) => {
+    const allowed = files.filter((f) => isSupportedAttachmentFile(f))
+    if (allowed.length !== files.length) {
+      setAttachmentError("Only image, PDF, Excel (.xlsx/.xls), and CSV files are allowed.")
+    } else {
+      setAttachmentError(null)
+    }
+    if (allowed.length > 0) {
+      setQueuedFiles((prev) => [
+        ...prev,
+        ...allowed.map((file) => ({ file, category: uploadCategory })),
+      ])
+    }
+  }
+
+  const handleRemoveExistingAttachment = async (idx: number) => {
+    const target = existingAttachments[idx]
+    if (!target) return
+    if (!window.confirm(`Remove attachment "${target.name}"?`)) return
+    try {
+      const s3Key = target.url?.split(".amazonaws.com/")[1]
+      if (s3Key) {
+        await fetch("/api/delete-from-s3", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: s3Key }),
+        }).catch(() => {})
+      }
+    } catch {}
+    setExistingAttachments((prev) => prev.filter((_, i) => i !== idx))
+  }
+
+  useEffect(() => {
+    if (!open) return
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items
+      if (!items) return
+      const pasted: File[] = []
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].kind === "file") {
+          const f = items[i].getAsFile()
+          if (f) pasted.push(f)
+        }
+      }
+      if (pasted.length > 0) {
+        e.preventDefault()
+        handleQueueFiles(pasted)
+      }
+    }
+    window.addEventListener("paste", onPaste)
+    return () => window.removeEventListener("paste", onPaste)
+  }, [open, uploadCategory])
 
   // Live calculations (instant, zero lag)
   const calc = useMemo(
@@ -494,6 +570,54 @@ export function CommissionReportAgentModal({
         memberid: memberId,
       }
 
+      // Upload any newly queued categorized attachments to S3 before saving
+      let finalAttachments: CommissionAttachmentItem[] = [...existingAttachments]
+      if (queuedFiles.length > 0) {
+        const uploadedNow: CommissionAttachmentItem[] = []
+        for (let i = 0; i < queuedFiles.length; i++) {
+          const { file, category } = queuedFiles[i]
+          const presignedRes = await fetch("/api/get-s3-upload-url", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fileName: file.name,
+              fileType: file.type || "application/octet-stream",
+              category: "commission-agent-breakdown",
+              attachmentType: category,
+              reportNumber: String(reportNumber),
+              assignedArea: profile?.assigned_area || "Unknown",
+              agentName: agentName.trim() || "Agent",
+              existingCount: finalAttachments.length,
+              fileIndex: i,
+            }),
+          })
+          if (!presignedRes.ok) {
+            const err = await presignedRes.json().catch(() => ({}))
+            throw new Error(err.error || `Failed to upload ${file.name}`)
+          }
+          const { uploadUrl, publicUrl, fileName } = await presignedRes.json()
+          const s3Res = await fetch(uploadUrl, {
+            method: "PUT",
+            headers: { "Content-Type": file.type || "application/octet-stream" },
+            body: file,
+          })
+          if (!s3Res.ok) throw new Error(`S3 upload failed for ${file.name}`)
+          uploadedNow.push({
+            name: fileName,
+            url: publicUrl,
+            category,
+            categoryLabel: getCommissionAttachmentCategoryLabel(category),
+            uploadedAt: new Date().toISOString(),
+            uploadedBy: profile?.full_name || profile?.email || "User",
+            uploadedByRole: profile?.role || undefined,
+          })
+        }
+        finalAttachments = [...finalAttachments, ...uploadedNow]
+      }
+      if (finalAttachments.length > 0 || (mode === "edit" && parseCommissionAttachments(agent?.attachments).length > 0)) {
+        payload.attachments = finalAttachments
+      }
+
       if (mode === "add") {
         const insertPayload: Record<string, any> = {
           ...payload,
@@ -520,6 +644,7 @@ export function CommissionReportAgentModal({
             team_leader_name: _tl,
             subteam_name: _st,
             unit_manager_name: _um,
+            attachments: _att,
             ...stripped
           } = insertPayload
           const retry = await supabase
@@ -1332,6 +1457,154 @@ export function CommissionReportAgentModal({
                 className="text-sm resize-none"
               />
             </div>
+          </div>
+
+          {/* Section 6: Categorized Attachments */}
+          <div className="rounded-lg border border-blue-200 bg-blue-50/30 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold text-[#001f3f] flex items-center gap-1.5">
+                <Paperclip className="h-4 w-4 text-[#3c8dbc]" />
+                Agent Attachments ({existingAttachments.length + queuedFiles.length})
+              </div>
+              <span className="text-[11px] text-gray-500">Pick, drag-drop, or paste (Ctrl+V)</span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              {COMMISSION_ATTACHMENT_CATEGORIES.map((cat) => (
+                <button
+                  key={cat.value}
+                  type="button"
+                  onClick={() => setUploadCategory(cat.value)}
+                  className={`px-2.5 py-1.5 rounded-md border text-[11px] font-medium text-left transition-colors ${
+                    uploadCategory === cat.value
+                      ? "bg-blue-600 text-white border-blue-600 shadow-sm"
+                      : "bg-white text-gray-700 border-gray-200 hover:bg-gray-50"
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+
+            <label
+              onDragOver={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+              }}
+              onDrop={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                handleQueueFiles(Array.from(e.dataTransfer.files))
+              }}
+              className="flex flex-col items-center justify-center border-2 border-dashed border-blue-300 rounded-lg py-4 px-3 bg-white/80 hover:bg-blue-50/60 cursor-pointer transition-colors"
+            >
+              <Upload className="h-5 w-5 text-blue-500 mb-1" />
+              <span className="text-xs font-medium text-[#001f3f]">
+                Click to select files or drag and drop here
+              </span>
+              <span className="text-[11px] text-gray-500 mt-0.5">
+                Images, PDF, Excel (.xlsx/.xls), or CSV
+              </span>
+              <input
+                type="file"
+                multiple
+                accept={ATTACHMENT_ACCEPT}
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files) handleQueueFiles(Array.from(e.target.files))
+                  e.target.value = ""
+                }}
+              />
+            </label>
+
+            {attachmentError && (
+              <div className="text-xs text-red-600 bg-red-50 border border-red-200 rounded px-2.5 py-1.5">
+                {attachmentError}
+              </div>
+            )}
+
+            {queuedFiles.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-blue-700">
+                  Queued to upload on Save ({queuedFiles.length}):
+                </div>
+                {queuedFiles.map((item, idx) => (
+                  <div
+                    key={`${item.file.name}-${idx}`}
+                    className="flex items-center justify-between gap-2 bg-white border border-blue-200 rounded px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="truncate font-medium text-gray-800 flex-1">{item.file.name}</span>
+                    <select
+                      value={item.category}
+                      onChange={(e) =>
+                        setQueuedFiles((prev) =>
+                          prev.map((f, i) => (i === idx ? { ...f, category: e.target.value } : f))
+                        )
+                      }
+                      className="border border-gray-300 rounded px-1.5 py-0.5 text-[11px] bg-white"
+                    >
+                      {COMMISSION_ATTACHMENT_CATEGORIES.map((c) => (
+                        <option key={c.value} value={c.value}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => setQueuedFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      className="text-gray-400 hover:text-red-600"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {existingAttachments.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-gray-600">
+                  Uploaded ({existingAttachments.length}):
+                </div>
+                {existingAttachments.map((file, idx) => (
+                  <div
+                    key={`${file.url}-${idx}`}
+                    className="flex items-center justify-between gap-2 bg-white border border-gray-200 rounded px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold border shrink-0 ${getCategoryBadgeClass(
+                          file.category
+                        )}`}
+                      >
+                        {file.categoryLabel || getCommissionAttachmentCategoryLabel(file.category)}
+                      </span>
+                      <span className="truncate text-[#001f3f]" title={file.name}>
+                        {file.name}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => window.open(file.url, "_blank")}
+                        className="text-blue-600 hover:text-blue-800 p-0.5"
+                        title="Open file"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveExistingAttachment(idx)}
+                        className="text-red-500 hover:text-red-700 p-0.5"
+                        title="Remove file"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
