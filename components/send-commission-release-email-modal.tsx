@@ -32,6 +32,7 @@ import {
   ATTACHMENT_ACCEPT,
   isSupportedAttachmentFile,
 } from "@/lib/attachment-types"
+import { EmailTagInput } from "@/components/email-tag-input"
 
 export interface ReleaseEmailHistoryItem {
   id: string
@@ -455,24 +456,31 @@ export function SendCommissionReleaseEmailModal({
                 <Label className="text-xs font-medium text-slate-700">
                   Recipient Email (To) <span className="text-red-500">*</span>
                 </Label>
-                <Input
+                <EmailTagInput
                   value={toEmail}
-                  onChange={(e) => setToEmail(e.target.value)}
-                  placeholder="leader@email.com (comma-separated for multiple)"
-                  className="h-9 text-sm bg-white"
+                  onChange={setToEmail}
+                  onSelectContact={(contact) => {
+                    if (!toName.trim() && contact.name) {
+                      setToName(contact.name)
+                    }
+                  }}
+                  userEmail={senderEmail || undefined}
+                  disabled={sending}
+                  placeholder="Search team, name, or type email..."
                 />
               </div>
             </div>
 
             <div className="space-y-1">
               <Label className="text-xs font-medium text-slate-700">
-                CC Emails (Optional — comma-separated)
+                CC Emails (Optional)
               </Label>
-              <Input
+              <EmailTagInput
                 value={ccEmails}
-                onChange={(e) => setCcEmails(e.target.value)}
-                placeholder={defaultCc || "accounting@company.com, manager@company.com"}
-                className="h-9 text-sm bg-white"
+                onChange={setCcEmails}
+                userEmail={senderEmail || undefined}
+                disabled={sending}
+                placeholder={defaultCc || "Search team, name, or type CC email..."}
               />
             </div>
 

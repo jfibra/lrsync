@@ -36,6 +36,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Badge } from "@/components/ui/badge"
+import { EmailTagInput } from "@/components/email-tag-input"
 import {
   Dialog,
   DialogContent,
@@ -1307,20 +1308,21 @@ export default function HostingerWebmailPage() {
           </DialogHeader>
 
           <div className="p-5 space-y-3">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-medium text-slate-500 w-14 shrink-0">To</span>
-              <Input
+            <div className="flex items-start gap-2">
+              <span className="text-xs font-medium text-slate-500 w-14 shrink-0 pt-2.5">To</span>
+              <EmailTagInput
                 value={composeTo}
-                onChange={(e) => setComposeTo(e.target.value)}
-                placeholder="recipient@example.com (comma-separated for multiple)"
-                className="h-9 text-sm"
+                onChange={setComposeTo}
+                userEmail={accountEmail || undefined}
+                placeholder="Search team, name, or type recipient email..."
+                className="flex-1"
               />
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
                 onClick={() => setShowCcBcc((v) => !v)}
-                className="text-xs text-[#3c8dbc] shrink-0"
+                className="text-xs text-[#3c8dbc] shrink-0 mt-0.5"
               >
                 {showCcBcc ? "Hide Cc/Bcc" : "Cc / Bcc"}
               </Button>
@@ -1328,22 +1330,24 @@ export default function HostingerWebmailPage() {
 
             {showCcBcc && (
               <>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-medium text-slate-500 w-14 shrink-0">Cc</span>
-                  <Input
+                <div className="flex items-start gap-2">
+                  <span className="text-xs font-medium text-slate-500 w-14 shrink-0 pt-2.5">Cc</span>
+                  <EmailTagInput
                     value={composeCc}
-                    onChange={(e) => setComposeCc(e.target.value)}
-                    placeholder="cc@example.com"
-                    className="h-9 text-sm"
+                    onChange={setComposeCc}
+                    userEmail={accountEmail || undefined}
+                    placeholder="Search team, name, or type CC email..."
+                    className="flex-1"
                   />
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-medium text-slate-500 w-14 shrink-0">Bcc</span>
-                  <Input
+                <div className="flex items-start gap-2">
+                  <span className="text-xs font-medium text-slate-500 w-14 shrink-0 pt-2.5">Bcc</span>
+                  <EmailTagInput
                     value={composeBcc}
-                    onChange={(e) => setComposeBcc(e.target.value)}
-                    placeholder="bcc@example.com"
-                    className="h-9 text-sm"
+                    onChange={setComposeBcc}
+                    userEmail={accountEmail || undefined}
+                    placeholder="Search team, name, or type BCC email..."
+                    className="flex-1"
                   />
                 </div>
               </>
