@@ -10,9 +10,16 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { SortableTableHead, sortData } from "@/components/ui/sortable-header"
-import { ArrowLeft, User, Calendar, Hash, FileText, PhilippinePeso, Users, Building2, MapPin, Plus, Pencil } from "lucide-react"
+import { ArrowLeft, User, Calendar, Hash, FileText, PhilippinePeso, Users, Building2, MapPin, Plus, Pencil, Paperclip, FolderOpen } from "lucide-react"
 import { Skeleton } from "@/components/ui/skeleton"
 import { CommissionReportAgentModal } from "@/components/commission-report-agent-modal"
+import {
+  AgentAttachmentsModal,
+  OverallCommissionAttachmentsModal,
+  parseCommissionAttachments,
+  type CommissionAttachmentItem,
+  type AgentAttachmentEntry,
+} from "@/components/commission-attachments-modals"
 import { logNotification } from "@/utils/logNotification"; // Adjust path as needed
 
 interface CommissionReport {
@@ -74,6 +81,7 @@ interface AgentBreakdown {
   tl_net_comm?: number
   remarks?: string
   invoice_number?: string
+  attachments?: any
 }
 
 interface SalesData {
@@ -108,6 +116,8 @@ export default function CommissionReportViewer() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [attachmentsModalOpen, setAttachmentsModalOpen] = useState(false);
+  const [selectedAgentForAttachments, setSelectedAgentForAttachments] = useState<AgentBreakdown | null>(null);
+  const [agentAttachmentsModalOpen, setAgentAttachmentsModalOpen] = useState(false);
 
   const [selectedAgent, setSelectedAgent] = useState<any>(null);
   const [agentModalOpen, setAgentModalOpen] = useState(false);
@@ -118,6 +128,47 @@ export default function CommissionReportViewer() {
   const canManageAgents = ["super_admin", "admin", "secretary"].includes(
     String(profile?.role || "").toLowerCase()
   );
+
+  const canManageAgentAttachments = ["super_admin", "admin", "secretary", "accounting"].includes(
+    String(profile?.role || "").toLowerCase()
+  );
+
+  const allAgentAttachments: AgentAttachmentEntry[] = useMemo(() => {
+    const entries: AgentAttachmentEntry[] = []
+    for (const agent of agentBreakdown) {
+      const files = parseCommissionAttachments(agent.attachments)
+      for (const file of files) {
+        entries.push({
+          ...file,
+          agent_uuid: agent.uuid,
+          agent_name: agent.agent_name || "Unknown Agent",
+          client: agent.client || undefined,
+          developer: agent.developer || undefined,
+        })
+      }
+    }
+    return entries
+  }, [agentBreakdown])
+
+  const overallAttachmentsCount = useMemo(() => {
+    const accCount = parseCommissionAttachments(report?.accounting_pot).length
+    const secCount = parseCommissionAttachments(report?.secretary_pot).length
+    return accCount + secCount + allAgentAttachments.length
+  }, [report?.accounting_pot, report?.secretary_pot, allAgentAttachments])
+
+  const handleOpenAgentAttachments = (agent: AgentBreakdown) => {
+    setSelectedAgentForAttachments(agent)
+    setAgentAttachmentsModalOpen(true)
+  }
+
+  const handleAgentAttachmentsUpdated = (agentUuid: string, updatedList: CommissionAttachmentItem[]) => {
+    setAgentBreakdown((prev) =>
+      prev.map((a) => (a.uuid === agentUuid ? { ...a, attachments: updatedList } : a))
+    )
+    setSelectedAgentForAttachments((prev) =>
+      prev && prev.uuid === agentUuid ? { ...prev, attachments: updatedList } : prev
+    )
+  }
 
   const handleAddAgentClick = () => {
     if (!canManageAgents) return;
@@ -760,13 +811,23 @@ export default function CommissionReportViewer() {
               <p className="text-gray-600">Detailed breakdown and sales information</p>
             </div>
           </div>
-          <Button
-            variant="outline"
-            className="bg-[#001f3f] border-[#001f3f] text-white hover:bg-white hover:text-[#001f3f]"
-            onClick={handleExportToExcel}
-          >
-            Generate Commission Report To Excel
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              className="border-[#3c8dbc] text-[#001f3f] bg-white hover:bg-blue-50"
+              onClick={() => setAttachmentsModalOpen(true)}
+            >
+              <FolderOpen className="h-4 w-4 mr-2 text-[#3c8dbc]" />
+              Overall Attachments ({overallAttachmentsCount})
+            </Button>
+            <Button
+              variant="outline"
+              className="bg-[#001f3f] border-[#001f3f] text-white hover:bg-white hover:text-[#001f3f]"
+              onClick={handleExportToExcel}
+            >
+              Generate Commission Report To Excel
+            </Button>
+          </div>
         </div>
 
         {/* Report Summary Cards */}
@@ -895,18 +956,21 @@ export default function CommissionReportViewer() {
                     <SortableTableHead field="status" currentSort={agentSortField} direction={agentSortDirection} onSort={handleAgentSort} className="text-[#001f3f] font-semibold">Status</SortableTableHead>
                     <TableHead className="text-[#001f3f] font-semibold">Remarks (Secretary)</TableHead>
                     <TableHead className="text-[#001f3f] font-semibold">Remarks (Accounting)</TableHead>
+                    <TableHead className="text-[#001f3f] font-semibold">Attachments</TableHead>
                     {canManageAgents && <TableHead className="text-[#001f3f] font-semibold text-right">Action</TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {sortedAgentBreakdown.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={canManageAgents ? 10 : 9} className="text-center py-8 text-gray-400">
+                      <TableCell colSpan={canManageAgents ? 11 : 10} className="text-center py-8 text-gray-400">
                         No agent breakdown data found
                       </TableCell>
                     </TableRow>
                   ) : (
-                    sortedAgentBreakdown.map((agent) => (
+                    sortedAgentBreakdown.map((agent) => {
+                      const agentFiles = parseCommissionAttachments(agent.attachments)
+                      return (
                       <TableRow
                         key={agent.uuid}
                         className={canManageAgents ? "border-gray-100 cursor-pointer hover:bg-blue-50" : "border-gray-100"}
@@ -923,6 +987,29 @@ export default function CommissionReportViewer() {
                         <TableCell className="text-[#001f3f] font-medium">{agent.status}</TableCell>
                         <TableCell className="text-[#001f3f] font-medium">{agent.secretary_remarks}</TableCell>
                         <TableCell className="text-[#001f3f] font-medium">{agent.accounting_remarks}</TableCell>
+                        <TableCell>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className={`h-7 px-2.5 text-xs ${
+                              agentFiles.length > 0
+                                ? "border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold"
+                                : "border-gray-300 bg-white text-gray-600 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300"
+                            }`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleOpenAgentAttachments(agent)
+                            }}
+                          >
+                            <Paperclip className="h-3.5 w-3.5 mr-1" />
+                            {agentFiles.length > 0
+                              ? `${agentFiles.length} file${agentFiles.length > 1 ? "s" : ""}`
+                              : canManageAgentAttachments
+                                ? "Attach"
+                                : "0 files"}
+                          </Button>
+                        </TableCell>
                         {canManageAgents && (
                           <TableCell className="text-right">
                             <Button
@@ -941,7 +1028,8 @@ export default function CommissionReportViewer() {
                           </TableCell>
                         )}
                       </TableRow>
-                    ))
+                      )
+                    })
                   )}
                 </TableBody>
               </Table>
@@ -1041,6 +1129,39 @@ export default function CommissionReportViewer() {
           onDeleted={handleAgentDeleted}
         />
       )}
+      <AgentAttachmentsModal
+        open={agentAttachmentsModalOpen}
+        onClose={() => {
+          setAgentAttachmentsModalOpen(false)
+          setSelectedAgentForAttachments(null)
+        }}
+        reportNumber={report.report_number}
+        assignedArea={report.user_profiles?.assigned_area || "Unknown"}
+        agent={selectedAgentForAttachments}
+        profile={profile}
+        canUpload={canManageAgentAttachments}
+        canDelete={canManageAgentAttachments}
+        onUpdated={handleAgentAttachmentsUpdated}
+      />
+      <OverallCommissionAttachmentsModal
+        open={attachmentsModalOpen}
+        onClose={() => setAttachmentsModalOpen(false)}
+        report={report}
+        agentAttachments={allAgentAttachments}
+        profile={profile}
+        canDeleteAccounting={["super_admin", "admin"].includes(String(profile?.role || "").toLowerCase())}
+        canDeleteSecretary={["super_admin", "admin", "secretary"].includes(String(profile?.role || "").toLowerCase())}
+        canDeleteAgent={canManageAgentAttachments}
+        onAttachmentDeleted={({ source, agentUuid, updatedList }) => {
+          if (source === "accounting") {
+            setReport((prev) => (prev ? { ...prev, accounting_pot: JSON.stringify(updatedList) } : prev))
+          } else if (source === "secretary") {
+            setReport((prev) => (prev ? { ...prev, secretary_pot: JSON.stringify(updatedList) } : prev))
+          } else if (source === "agent" && agentUuid) {
+            handleAgentAttachmentsUpdated(agentUuid, updatedList)
+          }
+        }}
+      />
     </div>
   )
 }

@@ -33,7 +33,12 @@ import {
   Download,
   ChevronLeft,
   ChevronRight,
+  FolderOpen,
 } from "lucide-react"
+import {
+  OverallCommissionAttachmentsModal,
+  parseCommissionAttachments,
+} from "@/components/commission-attachments-modals"
 import { CommissionReportViewModal } from "@/components/commission-report-view-modal"
 import { ConvertReportToVouchersModal } from "@/components/convert-report-to-vouchers-modal"
 import { logNotification } from "@/utils/logNotification"
@@ -185,6 +190,8 @@ export default function SuperAdminCommissionReportsPage() {
   const [assignedAreaFilter, setAssignedAreaFilter] = useState("all")
   const [attachmentsModalOpen, setAttachmentsModalOpen] = useState(false)
   const [selectedAttachmentsReport, setSelectedAttachmentsReport] = useState<CommissionReport | null>(null)
+  const [overallAttachmentsModalOpen, setOverallAttachmentsModalOpen] = useState(false)
+  const [selectedOverallReport, setSelectedOverallReport] = useState<CommissionReport | null>(null)
 
   const [imageLightboxOpen, setImageLightboxOpen] = useState(false)
   const [selectedImageReport, setSelectedImageReport] = useState(null)
@@ -202,6 +209,7 @@ export default function SuperAdminCommissionReportsPage() {
     { key: "sales_count", label: "Sales Count", visible: true },
     { key: "accounting_attachments", label: "Accounting Attachments", visible: true },
     { key: "secretary_attachments", label: "Secretary Attachments", visible: true },
+    { key: "overall_attachments", label: "Overall Attachments", visible: true },
     { key: "remarks", label: "Remarks", visible: true },
     { key: "actions", label: "Actions", visible: true },
   ])
@@ -1447,6 +1455,11 @@ export default function SuperAdminCommissionReportsPage() {
                               Attachments (Secretary)
                             </TableHead>
                           )}
+                          {columnVisibility.find((col) => col.key === "overall_attachments")?.visible && (
+                            <TableHead className="text-blue-700 font-semibold border-b border-blue-200">
+                              Overall Attachments
+                            </TableHead>
+                          )}
                           {columnVisibility.find((col) => col.key === "status")?.visible && (
                             <SortableTableHead
                               field="status"
@@ -1721,6 +1734,47 @@ export default function SuperAdminCommissionReportsPage() {
                                         )
                                       })()}
                                     </div>
+                                  </TableCell>
+                                )}
+                                {columnVisibility.find((col) => col.key === "overall_attachments")?.visible && (
+                                  <TableCell>
+                                    {(() => {
+                                      const accCount = parseCommissionAttachments(report.accounting_pot).length
+                                      const secCount = parseCommissionAttachments(report.secretary_pot).length
+                                      const agentCount = report.summary?.agent_attachments_count || 0
+                                      const totalAll = accCount + secCount + agentCount
+                                      return (
+                                        <div className="flex flex-col items-start gap-1">
+                                          <Badge
+                                            variant={totalAll > 0 ? "default" : "secondary"}
+                                            className={`cursor-pointer inline-flex items-center gap-1 ${
+                                              totalAll > 0
+                                                ? "bg-[#001f3f] hover:bg-blue-900 text-white"
+                                                : "bg-gray-100 text-gray-500 hover:bg-gray-200"
+                                            }`}
+                                            onClick={() => {
+                                              setSelectedOverallReport(report)
+                                              setOverallAttachmentsModalOpen(true)
+                                            }}
+                                          >
+                                            <FolderOpen className="h-3 w-3" />
+                                            {totalAll > 0 ? `${totalAll} total` : "0 files"}
+                                          </Badge>
+                                          {agentCount > 0 && (
+                                            <Badge
+                                              variant="outline"
+                                              className="cursor-pointer text-[10px] px-1.5 py-0 border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                                              onClick={() => {
+                                                setSelectedOverallReport(report)
+                                                setOverallAttachmentsModalOpen(true)
+                                              }}
+                                            >
+                                              {agentCount} per-agent
+                                            </Badge>
+                                          )}
+                                        </div>
+                                      )
+                                    })()}
                                   </TableCell>
                                 )}
                                 {columnVisibility.find((col) => col.key === "status")?.visible && (
@@ -2295,6 +2349,54 @@ export default function SuperAdminCommissionReportsPage() {
           }}
         />
       )}
+      <OverallCommissionAttachmentsModal
+        open={overallAttachmentsModalOpen}
+        onClose={() => {
+          setOverallAttachmentsModalOpen(false)
+          setSelectedOverallReport(null)
+        }}
+        report={selectedOverallReport}
+        agentAttachments={selectedOverallReport?.summary?.agent_attachments || []}
+        profile={profile}
+        canDeleteAccounting={true}
+        canDeleteSecretary={true}
+        canDeleteAgent={true}
+        onAttachmentDeleted={({ source, reportUuid, agentUuid, updatedList }) => {
+          const applyUpdate = (r: CommissionReport): CommissionReport => {
+            if (r.uuid !== reportUuid) return r
+            if (source === "accounting") {
+              return { ...r, accounting_pot: JSON.stringify(updatedList) }
+            }
+            if (source === "secretary") {
+              return { ...r, secretary_pot: JSON.stringify(updatedList) }
+            }
+            if (source === "agent" && agentUuid && r.summary) {
+              const existingAgentFiles = r.summary.agent_attachments || []
+              const agentSample = existingAgentFiles.find((a) => a.agent_uuid === agentUuid)
+              const remainingOtherAgents = existingAgentFiles.filter((a) => a.agent_uuid !== agentUuid)
+              const rebuiltForAgent = updatedList.map((f) => ({
+                ...f,
+                agent_uuid: agentUuid,
+                agent_name: agentSample?.agent_name || "Unknown Agent",
+                client: agentSample?.client,
+                developer: agentSample?.developer,
+              }))
+              const nextAgentAttachments = [...remainingOtherAgents, ...rebuiltForAgent]
+              return {
+                ...r,
+                summary: {
+                  ...r.summary,
+                  agent_attachments: nextAgentAttachments,
+                  agent_attachments_count: nextAgentAttachments.length,
+                },
+              }
+            }
+            return r
+          }
+          setReports((prev) => prev.map(applyUpdate))
+          setSelectedOverallReport((prev) => (prev ? applyUpdate(prev) : prev))
+        }}
+      />
       <Dialog open={salesBreakdownOpen} onOpenChange={setSalesBreakdownOpen}>
         <DialogContent className="max-w-7xl max-h-[90vh] overflow-y-auto bg-white">
           <DialogHeader>

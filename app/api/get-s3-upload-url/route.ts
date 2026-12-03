@@ -38,6 +38,7 @@ export async function POST(request: NextRequest) {
       userFullName = "Unknown",
       // Commission report metadata
       reportNumber = "Unknown",
+      agentName = "",
       isSecretary = false,
       fileIndex = 0,
     } = body;
@@ -48,24 +49,45 @@ export async function POST(request: NextRequest) {
     let s3Key = "";
     let finalFileName = "";
 
-    if (category === "commission-report" || category === "commission-report-secretary") {
+    if (
+      category === "commission-report" ||
+      category === "commission-report-secretary" ||
+      category === "commission-agent-breakdown"
+    ) {
       const safeReport = (reportNumber || "Unknown").replace(/[^\w\-]+/g, "_");
       const safeArea = (assignedArea || "Unknown").replace(/[^\w\- ]+/g, "_");
+      const isAgentBreakdown = category === "commission-agent-breakdown";
       const secretaryMode = category === "commission-report-secretary" || Boolean(isSecretary);
 
       let typeLabel = "Attachment";
       if (contentType === "application/pdf") {
-        typeLabel = secretaryMode ? "Secreatary_PDF_Attachment" : "Accounting_PDF_Attachment";
+        typeLabel = isAgentBreakdown
+          ? "Agent_PDF_Attachment"
+          : secretaryMode
+            ? "Secreatary_PDF_Attachment"
+            : "Accounting_PDF_Attachment";
       } else if (contentType.startsWith("image/")) {
-        typeLabel = secretaryMode ? "Secreatary_Image_Attachment" : "Accounting_Image_Attachment";
+        typeLabel = isAgentBreakdown
+          ? "Agent_Image_Attachment"
+          : secretaryMode
+            ? "Secreatary_Image_Attachment"
+            : "Accounting_Image_Attachment";
       } else if (
         contentType.includes("spreadsheet") ||
         contentType.includes("excel") ||
         /^(xlsx|xls)$/i.test(ext)
       ) {
-        typeLabel = secretaryMode ? "Secreatary_Excel_Attachment" : "Accounting_Excel_Attachment";
+        typeLabel = isAgentBreakdown
+          ? "Agent_Excel_Attachment"
+          : secretaryMode
+            ? "Secreatary_Excel_Attachment"
+            : "Accounting_Excel_Attachment";
       } else if (contentType.includes("csv") || /^csv$/i.test(ext)) {
-        typeLabel = secretaryMode ? "Secreatary_CSV_Attachment" : "Accounting_CSV_Attachment";
+        typeLabel = isAgentBreakdown
+          ? "Agent_CSV_Attachment"
+          : secretaryMode
+            ? "Secreatary_CSV_Attachment"
+            : "Accounting_CSV_Attachment";
       }
 
       const now = new Date();
@@ -83,8 +105,18 @@ export async function POST(request: NextRequest) {
           ? `${String(attachmentType).replace(/[^\w\-]+/g, "_")}_`
           : "";
       const seq = (Number(existingCount) || 0) + (Number(fileIndex) || 0) + 1;
-      finalFileName = `CR_${safeReport}-${categorySlug}${typeLabel}_${seq}-${datetime}.${ext}`;
-      s3Key = `lrsync/commission_report_attachments/${safeArea}/CR_${safeReport}/${finalFileName}`;
+      if (isAgentBreakdown) {
+        const safeAgent = (agentName || "Agent")
+          .replace(/[^\w\s\-]+/g, "")
+          .trim()
+          .replace(/\s+/g, "_")
+          .slice(0, 40) || "Agent";
+        finalFileName = `CR_${safeReport}-${safeAgent}-${categorySlug}${typeLabel}_${seq}-${datetime}.${ext}`;
+        s3Key = `lrsync/commission_report_attachments/${safeArea}/CR_${safeReport}/agents/${finalFileName}`;
+      } else {
+        finalFileName = `CR_${safeReport}-${categorySlug}${typeLabel}_${seq}-${datetime}.${ext}`;
+        s3Key = `lrsync/commission_report_attachments/${safeArea}/CR_${safeReport}/${finalFileName}`;
+      }
     } else if (category === "purchases" || category === "expense-request") {
       const now = new Date();
       const year = now.getFullYear();

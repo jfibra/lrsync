@@ -1,4 +1,8 @@
 import type { SupabaseClient } from "@supabase/supabase-js"
+import {
+  parseCommissionAttachments,
+  type AgentAttachmentEntry,
+} from "@/components/commission-attachments-modals"
 
 export interface CommissionReportSummary {
   developers: string[]
@@ -12,6 +16,8 @@ export interface CommissionReportSummary {
   breakdown_count: number
   has_unencoded: boolean
   comm_types: string[]
+  agent_attachments: AgentAttachmentEntry[]
+  agent_attachments_count: number
 }
 
 export const EMPTY_REPORT_SUMMARY: CommissionReportSummary = {
@@ -26,6 +32,8 @@ export const EMPTY_REPORT_SUMMARY: CommissionReportSummary = {
   breakdown_count: 0,
   has_unencoded: false,
   comm_types: [],
+  agent_attachments: [],
+  agent_attachments_count: 0,
 }
 
 export async function fetchCommissionReportSummaries(
@@ -42,22 +50,34 @@ export async function fetchCommissionReportSummaries(
       totalNetCommission: number
       breakdownCount: number
       hasUnencoded: boolean
+      agentAttachments: AgentAttachmentEntry[]
     }
   >()
 
   const PAGE_SIZE = 1000
   let from = 0
+  let includeAttachmentsCol = true
 
   while (true) {
+    const selectCols = includeAttachmentsCol
+      ? "uuid, commission_report_uuid, developer, agent_name, client, comm, agent_net_comm, tl_net_comm, um_net_comm, status, comm_type, attachments"
+      : "uuid, commission_report_uuid, developer, agent_name, client, comm, agent_net_comm, tl_net_comm, um_net_comm, status, comm_type"
+
     const { data, error } = await supabase
       .from("commission_agent_breakdown")
-      .select(
-        "commission_report_uuid, developer, agent_name, client, comm, agent_net_comm, tl_net_comm, um_net_comm, status, comm_type"
-      )
+      .select(selectCols)
       .is("deleted_at", null)
       .range(from, from + PAGE_SIZE - 1)
 
-    if (error || !data || data.length === 0) break
+    if (error) {
+      // Gracefully fallback if migration 40 hasn't been executed in Supabase yet
+      if (includeAttachmentsCol && String(error.message || "").toLowerCase().includes("attachments")) {
+        includeAttachmentsCol = false
+        continue
+      }
+      break
+    }
+    if (!data || data.length === 0) break
 
     for (const row of data as any[]) {
       const uuid = row.commission_report_uuid
@@ -74,6 +94,7 @@ export async function fetchCommissionReportSummaries(
           totalNetCommission: 0,
           breakdownCount: 0,
           hasUnencoded: false,
+          agentAttachments: [],
         }
         map.set(uuid, acc)
       }
@@ -99,6 +120,19 @@ export async function fetchCommissionReportSummaries(
         (Number(row.tl_net_comm) || 0) +
         (Number(row.um_net_comm) || 0)
       acc.breakdownCount += 1
+
+      if (includeAttachmentsCol && row.attachments) {
+        const parsedFiles = parseCommissionAttachments(row.attachments)
+        for (const file of parsedFiles) {
+          acc.agentAttachments.push({
+            ...file,
+            agent_uuid: row.uuid,
+            agent_name: agent || "Unknown Agent",
+            client: client || undefined,
+            developer: dev || undefined,
+          })
+        }
+      }
     }
 
     if (data.length < PAGE_SIZE) break
@@ -122,6 +156,8 @@ export async function fetchCommissionReportSummaries(
       breakdown_count: acc.breakdownCount,
       has_unencoded: acc.hasUnencoded,
       comm_types: Array.from(acc.commTypes),
+      agent_attachments: acc.agentAttachments,
+      agent_attachments_count: acc.agentAttachments.length,
     })
   })
 
