@@ -232,7 +232,7 @@ export async function POST(request: NextRequest) {
 
             <!-- Footer -->
             <div style="background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 16px 32px; text-align: center; font-size: 12px; color: #94a3b8;">
-              Sent via ${process.env.MAIL_FROM_NAME || "LR Accounting Software"} &bull; Automated Expense Approval System
+              Sent via ${process.env.MAIL_FROM_NAME || "LR Accounting"} &bull; Automated Expense Approval System
             </div>
           </div>
         </body>

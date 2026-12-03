@@ -40,6 +40,11 @@ export interface ReleaseEmailHistoryItem {
   sender_user_email: string
   sent_from_email: string
   is_custom_smtp?: boolean
+  smtp_message_id?: string | null
+  smtp_response?: string | null
+  accepted_emails?: string[]
+  rejected_emails?: string[]
+  saved_to_sent?: boolean
   to_name?: string | null
   to_emails: string[]
   cc_emails?: string[]
@@ -638,6 +643,33 @@ export function SendCommissionReleaseEmailModal({
                         <span className="font-semibold">CC:</span> {item.cc_emails.join(", ")}
                       </div>
                     )}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {item.accepted_emails && item.accepted_emails.length > 0 && (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] bg-emerald-50 border-emerald-200 text-emerald-800"
+                        >
+                          <CheckCircle2 className="w-2.5 h-2.5 mr-1" />
+                          SMTP Accepted ({item.accepted_emails.length})
+                        </Badge>
+                      )}
+                      {item.saved_to_sent && (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] bg-sky-50 border-sky-200 text-sky-800"
+                        >
+                          Saved to Hostinger Sent
+                        </Badge>
+                      )}
+                      {item.rejected_emails && item.rejected_emails.length > 0 && (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] bg-red-50 border-red-200 text-red-700"
+                        >
+                          Rejected: {item.rejected_emails.join(", ")}
+                        </Badge>
+                      )}
+                    </div>
                     {item.attachments_sent && item.attachments_sent.length > 0 && (
                       <div className="flex flex-wrap gap-1 pt-1">
                         {item.attachments_sent.map((att, idx) => (

@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS public.user_smtp_settings (
   mail_username varchar(255) NOT NULL DEFAULT 'info@filipinohomes.com',
   mail_password text NOT NULL DEFAULT 'X1x2x3@8888',
   mail_encryption varchar(20) NOT NULL DEFAULT 'ssl',
-  mail_from_name varchar(255) NOT NULL DEFAULT 'LR Accounting Software',
+  mail_from_name varchar(255) NOT NULL DEFAULT 'LR Accounting',
   mail_from varchar(255) NOT NULL DEFAULT 'no-reply@filipinohomes.com',
   mail_cc text DEFAULT 'it.dept.leuteriorealty@gmail.com',
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -61,7 +61,7 @@ SELECT DISTINCT
   'info@filipinohomes.com',
   'X1x2x3@8888',
   'ssl',
-  'LR Accounting Software',
+  'LR Accounting',
   'no-reply@filipinohomes.com',
   'it.dept.leuteriorealty@gmail.com'
 FROM public.user_profiles

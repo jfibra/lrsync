@@ -45,7 +45,7 @@ const DEFAULT_SMTP: SmtpFormState = {
   mail_username: "info@filipinohomes.com",
   mail_password: "",
   mail_encryption: "ssl",
-  mail_from_name: "LR Accounting Software",
+  mail_from_name: "LR Accounting",
   mail_from: "no-reply@filipinohomes.com",
   mail_cc: "it.dept.leuteriorealty@gmail.com",
 }
@@ -91,7 +91,7 @@ export function SmtpSettingsCard() {
               mail_username: data.settings.mail_username || "",
               mail_password: data.settings.mail_password || "",
               mail_encryption: data.settings.mail_encryption || "ssl",
-              mail_from_name: data.settings.mail_from_name || "LR Accounting Software",
+              mail_from_name: data.settings.mail_from_name || "LR Accounting",
               mail_from: data.settings.mail_from || "",
               mail_cc: data.settings.mail_cc || "",
             })
@@ -304,7 +304,7 @@ export function SmtpSettingsCard() {
                 <Input
                   value={form.mail_from_name}
                   onChange={(e) => setForm((f) => ({ ...f, mail_from_name: e.target.value }))}
-                  placeholder="LR Accounting Software"
+                  placeholder="LR Accounting"
                   className="bg-white border-slate-300 text-[#001f3f]"
                 />
               </div>

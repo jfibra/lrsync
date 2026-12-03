@@ -1192,6 +1192,32 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                             <span className="text-slate-500"> · CC: {eh.cc_emails.join(", ")}</span>
                           )}
                         </div>
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          {eh.accepted_emails && eh.accepted_emails.length > 0 && (
+                            <Badge
+                              variant="outline"
+                              className="text-[10px] bg-emerald-50 border-emerald-200 text-emerald-800"
+                            >
+                              SMTP Accepted ({eh.accepted_emails.length})
+                            </Badge>
+                          )}
+                          {eh.saved_to_sent && (
+                            <Badge
+                              variant="outline"
+                              className="text-[10px] bg-sky-50 border-sky-200 text-sky-800"
+                            >
+                              Saved to Hostinger Sent
+                            </Badge>
+                          )}
+                          {eh.rejected_emails && eh.rejected_emails.length > 0 && (
+                            <Badge
+                              variant="outline"
+                              className="text-[10px] bg-red-50 border-red-200 text-red-700"
+                            >
+                              Rejected: {eh.rejected_emails.join(", ")}
+                            </Badge>
+                          )}
+                        </div>
                         {eh.attachments_sent && eh.attachments_sent.length > 0 && (
                           <div className="flex flex-wrap gap-1 pt-0.5">
                             {eh.attachments_sent.map((att, idx) => (

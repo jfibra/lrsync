@@ -7,6 +7,12 @@ import {
   parseCcList,
   sendMailWithSmtp,
 } from "@/lib/smtp-mailer"
+import {
+  buildRawMimeMessage,
+  deriveImapConfig,
+  findSpecialFolder,
+  withImapClient,
+} from "@/lib/hostinger-webmail"
 import { formatS3Url } from "@/utils/s3-url"
 
 export const runtime = "nodejs"
@@ -259,6 +265,57 @@ export async function POST(request: NextRequest) {
       ccOverride: ccList,
     })
 
+    const acceptedEmails = (sendResult.accepted || []).map((a: any) => String(a))
+    const rejectedEmails = (sendResult.rejected || []).map((r: any) => String(r))
+
+    if (acceptedEmails.length === 0) {
+      return NextResponse.json(
+        {
+          error: `Hostinger SMTP rejected all recipients (${rejectedEmails.join(", ") || "unknown"}).`,
+        },
+        { status: 502 }
+      )
+    }
+
+    // Save a copy into the sender's Hostinger IMAP "Sent" folder so it appears in Hostinger Webmail
+    let savedToHostingerSent = false
+    if (isCustom && smtpConfig.mail_username && smtpConfig.mail_password) {
+      try {
+        const { host: imapHost, port: imapPort } = deriveImapConfig(smtpConfig)
+        const rawMime = await buildRawMimeMessage(smtpConfig, {
+          to: toList.join(", "),
+          cc: ccList.length > 0 ? ccList.join(", ") : undefined,
+          subject,
+          text: bodyText || subject,
+          html,
+          attachments: nodemailerAttachments.map((att) => ({
+            filename: att.filename,
+            content: att.content.toString("base64"),
+            contentType: att.contentType,
+          })),
+        })
+
+        await withImapClient(
+          {
+            userId: user.id,
+            userEmail: user.email || smtpConfig.mail_username,
+            config: smtpConfig,
+            imapHost,
+            imapPort,
+          },
+          async (client) => {
+            const sentFolder = await findSpecialFolder(client, "sent")
+            if (sentFolder) {
+              await client.append(sentFolder, rawMime, ["\\Seen"], new Date())
+              savedToHostingerSent = true
+            }
+          }
+        )
+      } catch (imapErr) {
+        console.warn("Could not append release email to Hostinger Sent folder:", imapErr)
+      }
+    }
+
     const historyEntry = {
       id: crypto.randomUUID(),
       sent_at: new Date().toISOString(),
@@ -270,6 +327,9 @@ export async function POST(request: NextRequest) {
       is_custom_smtp: isCustom,
       smtp_message_id: sendResult.messageId || null,
       smtp_response: sendResult.response || null,
+      accepted_emails: acceptedEmails,
+      rejected_emails: rejectedEmails,
+      saved_to_sent: savedToHostingerSent,
       to_name: toName || null,
       to_emails: toList,
       cc_emails: ccList,

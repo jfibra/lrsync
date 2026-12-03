@@ -23,7 +23,7 @@ export function getDefaultSmtpConfig(): SmtpConfig {
     mail_username: (process.env.MAIL_USERNAME || "info@filipinohomes.com").trim(),
     mail_password: (process.env.MAIL_PASSWORD || "").trim(),
     mail_encryption: (process.env.MAIL_ENCRYPTION || "ssl").trim().toLowerCase(),
-    mail_from_name: (process.env.MAIL_FROM_NAME || "LR Accounting Software")
+    mail_from_name: (process.env.MAIL_FROM_NAME || "LR Accounting")
       .replace(/^"|"$/g, "")
       .trim(),
     mail_from: (process.env.MAIL_FROM || "no-reply@filipinohomes.com").trim(),
@@ -156,7 +156,7 @@ export async function sendMailWithSmtp(
     },
   })
 
-  const fromName = (config.mail_from_name || "LR Accounting Software").replace(/^"|"$/g, "")
+  const fromName = (config.mail_from_name || "LR Accounting").replace(/^"|"$/g, "")
   const fromAddress = config.mail_from || config.mail_username || "no-reply@filipinohomes.com"
   const ccList = options.ccOverride
     ? Array.isArray(options.ccOverride)
