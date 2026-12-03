@@ -102,6 +102,22 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
   const [mergeModalOpen, setMergeModalOpen] = useState(false)
   const [releaseTitle, setReleaseTitle] = useState("")
   const [releaseRemarks, setReleaseRemarks] = useState("")
+  const [releaseTeamName, setReleaseTeamName] = useState("")
+  const [releaseTeamLeaderName, setReleaseTeamLeaderName] = useState("")
+  const [releaseTeamLeaderEmail, setReleaseTeamLeaderEmail] = useState("")
+  const [lrTeams, setLrTeams] = useState<
+    Array<{
+      id: number | string
+      name: string
+      logo?: string | null
+      leaders: Array<{ name: string; email: string; photo?: string | null }>
+    }>
+  >([])
+  const [loadingTeams, setLoadingTeams] = useState(false)
+  const [teamSearchQuery, setTeamSearchQuery] = useState("")
+  const [selectedTeamLeaders, setSelectedTeamLeaders] = useState<
+    Array<{ name: string; email: string; photo?: string | null }>
+  >([])
   const [merging, setMerging] = useState(false)
 
   // For Printing preview modal state (vouchers only, no attachments)
@@ -161,6 +177,64 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
   useEffect(() => {
     fetchVouchers()
   }, [profile?.id])
+
+  // Load LR App teams when Merge into Release modal opens
+  useEffect(() => {
+    if (!mergeModalOpen || lrTeams.length > 0) return
+    let cancelled = false
+    const loadTeams = async () => {
+      setLoadingTeams(true)
+      try {
+        const emailParam = profile?.email ? `?userEmail=${encodeURIComponent(profile.email)}` : ""
+        const res = await fetch(`/api/lrapp/teams${emailParam}`)
+        const data = await res.json().catch(() => ({}))
+        if (!cancelled && Array.isArray(data?.teams)) {
+          setLrTeams(data.teams)
+        }
+      } catch (err) {
+        console.error("Failed to fetch LRAPP teams:", err)
+      } finally {
+        if (!cancelled) setLoadingTeams(false)
+      }
+    }
+    loadTeams()
+    return () => {
+      cancelled = true
+    }
+  }, [mergeModalOpen, lrTeams.length, profile?.email])
+
+  const filteredLrTeams = useMemo(() => {
+    const q = teamSearchQuery.trim().toLowerCase()
+    if (!q) return lrTeams
+    return lrTeams.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.leaders.some(
+          (l) => l.name.toLowerCase().includes(q) || l.email.toLowerCase().includes(q)
+        )
+    )
+  }, [lrTeams, teamSearchQuery])
+
+  const handleSelectReleaseTeam = (teamName: string) => {
+    if (teamName === "__none__") {
+      setReleaseTeamName("")
+      setReleaseTeamLeaderName("")
+      setReleaseTeamLeaderEmail("")
+      setSelectedTeamLeaders([])
+      return
+    }
+    const found = lrTeams.find((t) => t.name === teamName)
+    setReleaseTeamName(teamName)
+    const leaders = found?.leaders || []
+    setSelectedTeamLeaders(leaders)
+    if (leaders.length > 0) {
+      setReleaseTeamLeaderName(leaders.map((l) => l.name).filter(Boolean).join(", "))
+      setReleaseTeamLeaderEmail(leaders.map((l) => l.email).filter(Boolean).join(", "))
+    } else {
+      setReleaseTeamLeaderName("")
+      setReleaseTeamLeaderEmail("")
+    }
+  }
 
   // Dynamic filter dropdown options derived from loaded vouchers
   const availableDevelopers = useMemo(() => {
@@ -801,33 +875,50 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
       const voucherIds = selectedVouchers.map((v) => v.id!).filter(Boolean)
       const voucherNumbers = selectedVouchers.map((v) => v.voucher_number).filter(Boolean)
 
-      const { error } = await supabase.from("commission_releases").insert([
-        {
-          title: releaseTitle.trim(),
-          remarks: releaseRemarks.trim() || null,
-          voucher_ids: voucherIds,
-          voucher_numbers: voucherNumbers,
-          total_gross_comm: selectedTotals.gross,
-          total_net_comm: selectedTotals.net,
-          combined_pdf_url: combinedPdfUrl,
-          pot_files: [],
-          created_by_uuid: profile?.auth_user_id || profile?.id || null,
-          created_by_name: profile?.full_name || null,
-          created_by_email: profile?.email || null,
-          assigned_area: profile?.assigned_area || null,
-        },
-      ])
+      const releasePayload: Record<string, any> = {
+        title: releaseTitle.trim(),
+        remarks: releaseRemarks.trim() || null,
+        team_name: releaseTeamName.trim() || null,
+        team_leader_name: releaseTeamLeaderName.trim() || null,
+        team_leader_email: releaseTeamLeaderEmail.trim() || null,
+        voucher_ids: voucherIds,
+        voucher_numbers: voucherNumbers,
+        total_gross_comm: selectedTotals.gross,
+        total_net_comm: selectedTotals.net,
+        combined_pdf_url: combinedPdfUrl,
+        pot_files: [],
+        created_by_uuid: profile?.auth_user_id || profile?.id || null,
+        created_by_name: profile?.full_name || null,
+        created_by_email: profile?.email || null,
+        assigned_area: profile?.assigned_area || null,
+      }
+
+      let { error } = await supabase.from("commission_releases").insert([releasePayload])
+
+      if (error && /column .* does not exist/i.test(error.message || "")) {
+        const {
+          team_name: _tn,
+          team_leader_name: _tln,
+          team_leader_email: _tle,
+          ...fallbackPayload
+        } = releasePayload
+        const retry = await supabase.from("commission_releases").insert([fallbackPayload])
+        error = retry.error
+      }
 
       if (error) throw error
 
       if (profile?.id) {
         await logNotification(supabase, {
           action: "commission_release_created",
-          description: `Commission Release "${releaseTitle.trim()}" created from ${selectedVouchers.length} voucher(s) (+${selectedTotals.extraAttachmentsCount} extra attachment(s))`,
+          description: `Commission Release "${releaseTitle.trim()}" created from ${selectedVouchers.length} voucher(s) (+${selectedTotals.extraAttachmentsCount} extra attachment(s))${releaseTeamName.trim() ? ` · Team: ${releaseTeamName.trim()}` : ""}`,
           ip_address: null,
           location: null,
           meta: JSON.stringify({
             title: releaseTitle.trim(),
+            team_name: releaseTeamName.trim() || null,
+            team_leader_name: releaseTeamLeaderName.trim() || null,
+            team_leader_email: releaseTeamLeaderEmail.trim() || null,
             voucherNumbers,
             totalGrossComm: selectedTotals.gross,
             totalNetComm: selectedTotals.net,
@@ -841,6 +932,11 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
       }
 
       setSelectedIds([])
+      setReleaseTeamName("")
+      setReleaseTeamLeaderName("")
+      setReleaseTeamLeaderEmail("")
+      setSelectedTeamLeaders([])
+      setTeamSearchQuery("")
       setMergeModalOpen(false)
       alert(`Release "${releaseTitle.trim()}" created and grouped under Commission > Releases!`)
     } catch (err: any) {
@@ -1808,6 +1904,116 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
                   placeholder="e.g. FHVIP RELEASE 11.7.24"
                   className="bg-white text-[#001f3f] border-slate-300"
                 />
+              </div>
+
+              {/* Optional Team, Team Leader & Email (auto-filled from LR App Teams API) */}
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label className="text-xs font-semibold text-[#001f3f]">
+                    Team &amp; Team Leader (Optional)
+                  </Label>
+                  {loadingTeams && (
+                    <span className="text-[11px] text-slate-500 inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Loading teams...
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <Input
+                    value={teamSearchQuery}
+                    onChange={(e) => setTeamSearchQuery(e.target.value)}
+                    placeholder="Filter teams or leaders..."
+                    className="h-8 text-xs bg-white border-slate-300"
+                  />
+                  <Select
+                    value={releaseTeamName || "__none__"}
+                    onValueChange={handleSelectReleaseTeam}
+                  >
+                    <SelectTrigger className="h-8 text-xs bg-white border-slate-300 text-[#001f3f]">
+                      <SelectValue placeholder="Select a team (optional)" />
+                    </SelectTrigger>
+                    <SelectContent className="max-h-60">
+                      <SelectItem value="__none__">No team selected</SelectItem>
+                      {filteredLrTeams.map((t) => (
+                        <SelectItem key={t.id} value={t.name}>
+                          {t.name}
+                          {t.leaders.length > 0 ? ` (${t.leaders[0].name})` : ""}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {releaseTeamName && selectedTeamLeaders.length === 0 && (
+                  <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                    No Team Leader assigned yet for {releaseTeamName}. You can type one manually below.
+                  </p>
+                )}
+
+                {selectedTeamLeaders.length > 1 && (
+                  <div className="space-y-1">
+                    <span className="text-[11px] text-slate-500">
+                      Co-leaders ({selectedTeamLeaders.length}) — click to pick one or keep all:
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReleaseTeamLeaderName(
+                            selectedTeamLeaders.map((l) => l.name).filter(Boolean).join(", ")
+                          )
+                          setReleaseTeamLeaderEmail(
+                            selectedTeamLeaders.map((l) => l.email).filter(Boolean).join(", ")
+                          )
+                        }}
+                        className="text-[11px] px-2 py-0.5 rounded-full border border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100"
+                      >
+                        All Co-Leaders
+                      </button>
+                      {selectedTeamLeaders.map((leader, idx) => (
+                        <button
+                          key={`${leader.email}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setReleaseTeamLeaderName(leader.name)
+                            setReleaseTeamLeaderEmail(leader.email)
+                          }}
+                          className={`text-[11px] px-2 py-0.5 rounded-full border transition ${
+                            releaseTeamLeaderName === leader.name
+                              ? "bg-[#001f3f] text-white border-[#001f3f]"
+                              : "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
+                          }`}
+                        >
+                          {leader.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-slate-600">Team Leader</Label>
+                    <Input
+                      value={releaseTeamLeaderName}
+                      onChange={(e) => setReleaseTeamLeaderName(e.target.value)}
+                      placeholder="Auto-fills on team selection"
+                      className="h-8 text-xs bg-white text-[#001f3f] border-slate-300"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-slate-600">Team Leader Email</Label>
+                    <Input
+                      type="email"
+                      value={releaseTeamLeaderEmail}
+                      onChange={(e) => setReleaseTeamLeaderEmail(e.target.value)}
+                      placeholder="Auto-fills on team selection"
+                      className="h-8 text-xs bg-white text-[#001f3f] border-slate-300"
+                    />
+                  </div>
+                </div>
               </div>
 
               <div className="space-y-1.5">

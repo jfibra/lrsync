@@ -195,6 +195,44 @@ export function VoucherDocumentCropper({
     }
   }
 
+  // Desktop keyboard arrow nudging for precise crop positioning
+  useEffect(() => {
+    if (!open || !sourceImageUrl || loadingDoc) return
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+
+      if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+        return
+      }
+
+      e.preventDefault()
+      const step = e.shiftKey ? 4 : e.altKey ? 0.25 : 1
+
+      setCrop((prev) => {
+        let nx = prev.x
+        let ny = prev.y
+        if (e.key === "ArrowLeft") nx = Math.max(0, prev.x - step)
+        if (e.key === "ArrowRight") nx = Math.min(100 - prev.w, prev.x + step)
+        if (e.key === "ArrowUp") ny = Math.max(0, prev.y - step)
+        if (e.key === "ArrowDown") ny = Math.min(100 - prev.h, prev.y + step)
+        return { ...prev, x: nx, y: ny }
+      })
+    }
+
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [open, sourceImageUrl, loadingDoc])
+
   const getRelativePercent = (clientX: number, clientY: number) => {
     const container = containerRef.current
     if (!container) return { px: 0, py: 0 }
@@ -205,13 +243,19 @@ export function VoucherDocumentCropper({
   }
 
   const startInteraction = (
-    e: React.MouseEvent | React.TouchEvent,
+    e: React.PointerEvent<HTMLElement>,
     mode: "new" | "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w"
   ) => {
     e.stopPropagation()
-    const clientX = "touches" in e ? e.touches[0].clientX : e.clientX
-    const clientY = "touches" in e ? e.touches[0].clientY : e.clientY
-    const { px, py } = getRelativePercent(clientX, clientY)
+    if (e.pointerType === "touch") {
+      e.preventDefault()
+    }
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {
+      // ignore if unsupported
+    }
+    const { px, py } = getRelativePercent(e.clientX, e.clientY)
 
     setIsDragging(true)
     setDragMode(mode)
@@ -224,11 +268,12 @@ export function VoucherDocumentCropper({
     }
   }
 
-  const onMoveInteraction = (e: React.MouseEvent | React.TouchEvent) => {
+  const onMoveInteraction = (e: React.PointerEvent<HTMLElement>) => {
     if (!isDragging || !dragStart || !dragMode) return
-    const clientX = "touches" in e ? e.touches[0].clientX : e.clientX
-    const clientY = "touches" in e ? e.touches[0].clientY : e.clientY
-    const { px, py } = getRelativePercent(clientX, clientY)
+    if (e.pointerType === "touch") {
+      e.preventDefault()
+    }
+    const { px, py } = getRelativePercent(e.clientX, e.clientY)
     const dx = px - dragStart.mouseX
     const dy = py - dragStart.mouseY
     const s = dragStart.startCrop
@@ -340,16 +385,16 @@ export function VoucherDocumentCropper({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl max-h-[94vh] overflow-y-auto bg-white text-[#001f3f]">
+      <DialogContent className="w-[96vw] max-w-4xl max-h-[94vh] p-3 sm:p-6 overflow-y-auto bg-white text-[#001f3f]">
         <DialogHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <DialogTitle className="text-xl font-bold text-[#001f3f] flex items-center gap-2">
+              <DialogTitle className="text-lg sm:text-xl font-bold text-[#001f3f] flex items-center gap-2">
                 <Crop className="w-5 h-5 text-[#0284c7]" />
                 {title}
               </DialogTitle>
               <p className="text-xs text-slate-500 mt-0.5">
-                Drag on the document or adjust the corner handles to crop the area you want to attach onto the bondpaper.
+                Drag or adjust handles to crop. On desktop, use Arrow keys to move the crop area (Shift for larger steps).
               </p>
             </div>
 
@@ -408,12 +453,10 @@ export function VoucherDocumentCropper({
         </DialogHeader>
 
         <div
-          className="bg-slate-900/95 rounded-xl p-4 flex items-center justify-center min-h-[420px] max-h-[68vh] overflow-auto select-none"
-          onMouseMove={onMoveInteraction}
-          onMouseUp={stopInteraction}
-          onMouseLeave={stopInteraction}
-          onTouchMove={onMoveInteraction}
-          onTouchEnd={stopInteraction}
+          className="bg-slate-900/95 rounded-xl p-2 sm:p-4 flex items-center justify-center min-h-[300px] sm:min-h-[420px] max-h-[64vh] sm:max-h-[68vh] overflow-auto select-none touch-none"
+          onPointerMove={onMoveInteraction}
+          onPointerUp={stopInteraction}
+          onPointerCancel={stopInteraction}
         >
           {loadingDoc ? (
             <div className="text-center text-white py-16">
@@ -423,16 +466,15 @@ export function VoucherDocumentCropper({
           ) : sourceImageUrl ? (
             <div
               ref={containerRef}
-              onMouseDown={(e) => startInteraction(e, "new")}
-              onTouchStart={(e) => startInteraction(e, "new")}
-              className="relative inline-block cursor-crosshair shadow-2xl"
+              onPointerDown={(e) => startInteraction(e, "new")}
+              className="relative inline-block cursor-crosshair shadow-2xl touch-none"
             >
               <img
                 ref={imgRef}
                 src={sourceImageUrl}
                 alt="Document to crop"
                 draggable={false}
-                className="max-w-full max-h-[62vh] w-auto h-auto block select-none pointer-events-none"
+                className="max-w-full max-h-[58vh] sm:max-h-[62vh] w-auto h-auto block select-none pointer-events-none"
               />
 
               {/* Darkened overlay outside crop */}
@@ -449,15 +491,14 @@ export function VoucherDocumentCropper({
 
               {/* Interactive Crop Box */}
               <div
-                onMouseDown={(e) => startInteraction(e, "move")}
-                onTouchStart={(e) => startInteraction(e, "move")}
+                onPointerDown={(e) => startInteraction(e, "move")}
                 style={{
                   left: `${crop.x}%`,
                   top: `${crop.y}%`,
                   width: `${crop.w}%`,
                   height: `${crop.h}%`,
                 }}
-                className="absolute border-2 border-sky-400 shadow-[0_0_0_1px_rgba(0,0,0,0.5)] cursor-move"
+                className="absolute border-2 border-sky-400 shadow-[0_0_0_1px_rgba(0,0,0,0.5)] cursor-move touch-none"
               >
                 {/* Rule of thirds grid lines */}
                 <div className="absolute inset-0 grid grid-cols-3 grid-rows-3 pointer-events-none">
@@ -472,49 +513,49 @@ export function VoucherDocumentCropper({
                   <div />
                 </div>
 
-                {/* Edge Handles (Top, Bottom, Left, Right) for precise thin-strip cropping */}
+                {/* Edge Handles (larger touch targets on mobile/tablet) */}
                 <div
-                  onMouseDown={(e) => startInteraction(e, "n")}
-                  onTouchStart={(e) => startInteraction(e, "n")}
-                  className="absolute -top-1.5 left-2 right-2 h-3 cursor-ns-resize"
+                  onPointerDown={(e) => startInteraction(e, "n")}
+                  className="absolute -top-2.5 sm:-top-1.5 left-3 right-3 h-5 sm:h-3 cursor-ns-resize touch-none"
                 />
                 <div
-                  onMouseDown={(e) => startInteraction(e, "s")}
-                  onTouchStart={(e) => startInteraction(e, "s")}
-                  className="absolute -bottom-1.5 left-2 right-2 h-3 cursor-ns-resize"
+                  onPointerDown={(e) => startInteraction(e, "s")}
+                  className="absolute -bottom-2.5 sm:-bottom-1.5 left-3 right-3 h-5 sm:h-3 cursor-ns-resize touch-none"
                 />
                 <div
-                  onMouseDown={(e) => startInteraction(e, "w")}
-                  onTouchStart={(e) => startInteraction(e, "w")}
-                  className="absolute top-2 bottom-2 -left-1.5 w-3 cursor-ew-resize"
+                  onPointerDown={(e) => startInteraction(e, "w")}
+                  className="absolute top-3 bottom-3 -left-2.5 sm:-left-1.5 w-5 sm:w-3 cursor-ew-resize touch-none"
                 />
                 <div
-                  onMouseDown={(e) => startInteraction(e, "e")}
-                  onTouchStart={(e) => startInteraction(e, "e")}
-                  className="absolute top-2 bottom-2 -right-1.5 w-3 cursor-ew-resize"
+                  onPointerDown={(e) => startInteraction(e, "e")}
+                  className="absolute top-3 bottom-3 -right-2.5 sm:-right-1.5 w-5 sm:w-3 cursor-ew-resize touch-none"
                 />
 
-                {/* Sleek Corner Handles */}
+                {/* Corner Handles (larger touch hit zones on mobile/tablet) */}
                 <div
-                  onMouseDown={(e) => startInteraction(e, "nw")}
-                  onTouchStart={(e) => startInteraction(e, "nw")}
-                  className="absolute -top-1.5 -left-1.5 w-3 h-3 bg-sky-500 border border-white rounded-sm cursor-nwse-resize z-10"
-                />
+                  onPointerDown={(e) => startInteraction(e, "nw")}
+                  className="absolute -top-3.5 -left-3.5 sm:-top-2 sm:-left-2 w-7 h-7 sm:w-4 sm:h-4 flex items-center justify-center cursor-nwse-resize z-10 touch-none"
+                >
+                  <span className="w-3.5 h-3.5 sm:w-3 sm:h-3 bg-sky-500 border-2 border-white rounded-sm shadow" />
+                </div>
                 <div
-                  onMouseDown={(e) => startInteraction(e, "ne")}
-                  onTouchStart={(e) => startInteraction(e, "ne")}
-                  className="absolute -top-1.5 -right-1.5 w-3 h-3 bg-sky-500 border border-white rounded-sm cursor-nesw-resize z-10"
-                />
+                  onPointerDown={(e) => startInteraction(e, "ne")}
+                  className="absolute -top-3.5 -right-3.5 sm:-top-2 sm:-right-2 w-7 h-7 sm:w-4 sm:h-4 flex items-center justify-center cursor-nesw-resize z-10 touch-none"
+                >
+                  <span className="w-3.5 h-3.5 sm:w-3 sm:h-3 bg-sky-500 border-2 border-white rounded-sm shadow" />
+                </div>
                 <div
-                  onMouseDown={(e) => startInteraction(e, "sw")}
-                  onTouchStart={(e) => startInteraction(e, "sw")}
-                  className="absolute -bottom-1.5 -left-1.5 w-3 h-3 bg-sky-500 border border-white rounded-sm cursor-nesw-resize z-10"
-                />
+                  onPointerDown={(e) => startInteraction(e, "sw")}
+                  className="absolute -bottom-3.5 -left-3.5 sm:-bottom-2 sm:-left-2 w-7 h-7 sm:w-4 sm:h-4 flex items-center justify-center cursor-nesw-resize z-10 touch-none"
+                >
+                  <span className="w-3.5 h-3.5 sm:w-3 sm:h-3 bg-sky-500 border-2 border-white rounded-sm shadow" />
+                </div>
                 <div
-                  onMouseDown={(e) => startInteraction(e, "se")}
-                  onTouchStart={(e) => startInteraction(e, "se")}
-                  className="absolute -bottom-1.5 -right-1.5 w-3 h-3 bg-sky-500 border border-white rounded-sm cursor-nwse-resize z-10"
-                />
+                  onPointerDown={(e) => startInteraction(e, "se")}
+                  className="absolute -bottom-3.5 -right-3.5 sm:-bottom-2 sm:-right-2 w-7 h-7 sm:w-4 sm:h-4 flex items-center justify-center cursor-nwse-resize z-10 touch-none"
+                >
+                  <span className="w-3.5 h-3.5 sm:w-3 sm:h-3 bg-sky-500 border-2 border-white rounded-sm shadow" />
+                </div>
               </div>
             </div>
           ) : null}
