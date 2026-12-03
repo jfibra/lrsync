@@ -33,6 +33,7 @@ import { useAuth } from "@/contexts/auth-context"
 import { supabase } from "@/lib/supabase/client"
 import { logNotification } from "@/utils/logNotification"
 import { formatS3Url } from "@/utils/s3-url"
+import { parseExpensePotAttachments } from "@/components/expense-pot-attachments-modal"
 import { downloadAttachmentsAsZip } from "@/utils/download-attachments"
 
 interface ViewExpenseInvoiceModalProps {
@@ -550,6 +551,38 @@ export function ViewExpenseInvoiceModal({
           </div>
         )}
 
+        {/* Attached POT & Supporting Files */}
+        {(() => {
+          const potFiles = parseExpensePotAttachments((invoice as any)?.pot_attachments)
+          if (potFiles.length === 0) return null
+          return (
+            <div className="bg-sky-50/70 border border-sky-200 rounded-xl p-4 space-y-2.5">
+              <div className="text-xs font-bold text-[#001f3f] flex items-center gap-1.5">
+                <Paperclip className="w-4 h-4 text-[#3c8dbc]" />
+                POT &amp; Supporting Attachments ({potFiles.length})
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {potFiles.map((att, idx) => (
+                  <a
+                    key={`${att.url}-${idx}`}
+                    href={formatS3Url(att.url)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 bg-white border border-sky-200 rounded-lg px-3 py-1.5 text-xs font-semibold text-[#001f3f] hover:bg-sky-100 transition-colors"
+                  >
+                    <Paperclip className="w-3.5 h-3.5 text-[#3c8dbc]" />
+                    <span className="max-w-[180px] truncate">{att.name}</span>
+                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-100 text-sky-800">
+                      {att.categoryLabel}
+                    </span>
+                    <ExternalLink className="w-3 h-3 text-slate-400" />
+                  </a>
+                ))}
+              </div>
+            </div>
+          )
+        })()}
+
         {/* Super Admin Manual Approval with Mandatory Proof Attachment */}
         {canManualApprove && !isApproved && !isConverted && (
           <div className="bg-amber-50/70 border-2 border-amber-300 rounded-xl p-5 space-y-4">
@@ -574,7 +607,7 @@ export function ViewExpenseInvoiceModal({
                 <input
                   type="file"
                   multiple
-                  accept="image/*,application/pdf"
+                  accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                   className="hidden"
                   disabled={uploadingProof || submittingManualApproval}
                   onChange={(e) => {

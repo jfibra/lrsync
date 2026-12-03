@@ -25,6 +25,7 @@ import {
   ShieldCheck,
   ExternalLink,
   RotateCcw,
+  Paperclip,
 } from "lucide-react"
 import { format } from "date-fns"
 import Link from "next/link"
@@ -43,6 +44,10 @@ import { CreateExpenseInvoiceModal } from "@/components/create-expense-invoice-m
 import { ConvertExpenseToPurchaseModal } from "@/components/convert-expense-to-purchase-modal"
 import { ViewExpenseInvoiceModal } from "@/components/view-expense-invoice-modal"
 import { ViewPurchasesModal } from "@/components/view-purchases-modal"
+import {
+  ExpensePotAttachmentsModal,
+  parseExpensePotAttachments,
+} from "@/components/expense-pot-attachments-modal"
 import type { ExpenseInvoiceRecord } from "@/components/expense-invoice-document"
 
 interface ExpenseRequestManagerProps {
@@ -88,6 +93,7 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
   const [selectedItemForView, setSelectedItemForView] = useState<ExpenseRequestRecord | null>(null)
 
   const [sendingEmailId, setSendingEmailId] = useState<string | null>(null)
+  const [potModalInvoice, setPotModalInvoice] = useState<ExpenseInvoiceRecord | null>(null)
 
   const isAnthonyLeuterio =
     user?.email?.toLowerCase() === "mindworth@gmail.com" ||
@@ -1188,6 +1194,28 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
                                     : "View / PDF"}
                                 </Button>
 
+                                {(() => {
+                                  const potCount = parseExpensePotAttachments(
+                                    (inv as any).pot_attachments
+                                  ).length
+                                  return (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => setPotModalInvoice(inv)}
+                                      className={
+                                        potCount > 0
+                                          ? "h-8 text-xs border-emerald-500 text-emerald-800 bg-emerald-50 hover:bg-emerald-100 font-semibold"
+                                          : "h-8 text-xs border-indigo-400 text-indigo-700 bg-white hover:bg-indigo-50"
+                                      }
+                                      title="Attach Proof of Transfer (POT) or supporting files"
+                                    >
+                                      <Paperclip className="w-3.5 h-3.5 mr-1" />
+                                      {potCount > 0 ? `POT / Files (${potCount})` : "Attach POT"}
+                                    </Button>
+                                  )
+                                })()}
+
                                 {!isConverted && (
                                   <Button
                                     size="sm"
@@ -1287,6 +1315,28 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
         purchase={selectedItemForView as any}
         tableName="expense_requests"
         onAttachmentDeleted={fetchData}
+      />
+
+      {/* Expense Voucher POT & Supporting Files Attachment Modal */}
+      <ExpensePotAttachmentsModal
+        open={Boolean(potModalInvoice)}
+        invoice={potModalInvoice}
+        profile={profile}
+        onClose={() => setPotModalInvoice(null)}
+        onUpdated={(invoiceId, updatedAttachments) => {
+          setInvoices((prev) =>
+            prev.map((item) =>
+              item.id === invoiceId
+                ? ({ ...item, pot_attachments: updatedAttachments } as any)
+                : item
+            )
+          )
+          setPotModalInvoice((prev) =>
+            prev && prev.id === invoiceId
+              ? ({ ...prev, pot_attachments: updatedAttachments } as any)
+              : prev
+          )
+        }}
       />
     </div>
   )

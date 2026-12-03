@@ -29,6 +29,17 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
+import { logNotification } from "@/utils/logNotification"
+import {
   AlertTriangle,
   ArrowDown,
   ArrowRightCircle,
@@ -48,6 +59,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   Users,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -284,12 +296,15 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
   const [collectors, setCollectors] = useState<CollectorOption[]>([])
   const [areas, setAreas] = useState<string[]>([])
 
-  // Review / Edit modal, Convert modal & Smart AI Upload modal state
+  // Review / Edit modal, Convert modal, Smart AI Upload modal & Super Admin Delete state
   const [selectedTx, setSelectedTx] = useState<CollectorTransaction | null>(null)
   const [convertTx, setConvertTx] = useState<CollectorTransaction | null>(null)
   const [convertOpen, setConvertOpen] = useState(false)
   const [smartUploadOpen, setSmartUploadOpen] = useState(false)
+  const [deleteTx, setDeleteTx] = useState<CollectorTransaction | null>(null)
+  const [isDeletingTx, setIsDeletingTx] = useState(false)
 
+  const isSuperAdmin = role === "super_admin"
   const roleSlug = role.replace("_", "-")
   const canManageVoucherNo = role === "super_admin" || role === "admin"
 
@@ -543,6 +558,58 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
     setSelectedTx(null)
     if (searchParams.get("collection_id")) {
       router.replace(pathname, { scroll: false })
+    }
+  }
+
+  const handleConfirmDeleteTx = async () => {
+    if (!isSuperAdmin || !deleteTx) return
+    setIsDeletingTx(true)
+    try {
+      const { error } = await supabase
+        .from("collector_transactions")
+        .update({
+          is_deleted: true,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", deleteTx.id)
+
+      if (error) throw error
+
+      try {
+        await logNotification(supabase, {
+          action: "collector_transaction_deleted",
+          description: `Deleted cheque verification record (${deleteTx.developer_name || "Unknown Developer"}${deleteTx.cheque_number ? ` · Cheque #${deleteTx.cheque_number}` : ""}${deleteTx.voucher_number ? ` · Voucher #${deleteTx.voucher_number}` : ""}) by ${profile?.full_name || user?.email || "Super Admin"}`,
+          ip_address: null,
+          location: null,
+          meta: JSON.stringify({
+            collector_transaction_id: deleteTx.id,
+            developer_name: deleteTx.developer_name,
+            cheque_number: deleteTx.cheque_number,
+            voucher_number: deleteTx.voucher_number,
+            commission_amount: deleteTx.commission_amount,
+            workflow_status: deleteTx.workflow_status,
+            sales_id: deleteTx.sales_id || null,
+          }),
+          user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
+          user_email: profile?.email || user?.email || "",
+          user_name: profile?.full_name || user?.email || "Super Admin",
+          user_uuid: profile?.id || user?.id || "",
+        })
+      } catch (logErr) {
+        console.error("Failed to log collector delete notification:", logErr)
+      }
+
+      if (selectedTx?.id === deleteTx.id) {
+        setSelectedTx(null)
+      }
+      toast.success("Record deleted from Cheque Verification")
+      setDeleteTx(null)
+      refreshAll()
+    } catch (err: any) {
+      console.error("Failed to delete collector transaction:", err)
+      toast.error(err?.message || "Failed to delete record")
+    } finally {
+      setIsDeletingTx(false)
     }
   }
 
@@ -1204,6 +1271,18 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
                                 Convert
                               </Button>
                             )}
+                            {isSuperAdmin && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700"
+                                onClick={() => setDeleteTx(tx)}
+                                title="Delete record"
+                              >
+                                <Trash2 className="h-3.5 w-3.5 mr-1" />
+                                Delete
+                              </Button>
+                            )}
                           </div>
                         </div>
                       )
@@ -1387,6 +1466,17 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
                                   Convert
                                 </Button>
                               )}
+                              {isSuperAdmin && (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="text-red-600 hover:bg-red-50 hover:text-red-700 px-2"
+                                  onClick={() => setDeleteTx(tx)}
+                                  title="Delete record"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
                             </div>
                           </TableCell>
                         </TableRow>
@@ -1455,6 +1545,82 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
         role={role}
         onSaved={() => refreshAll()}
       />
+
+      {/* Super Admin Delete Record Confirmation */}
+      {isSuperAdmin && (
+        <AlertDialog open={Boolean(deleteTx)} onOpenChange={(open) => !open && !isDeletingTx && setDeleteTx(null)}>
+          <AlertDialogContent className="bg-white">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-[#001f3f] flex items-center gap-2">
+                <Trash2 className="h-5 w-5 text-red-600" />
+                Delete Cheque Verification Record?
+              </AlertDialogTitle>
+              <AlertDialogDescription asChild>
+                <div className="space-y-2 text-sm text-slate-600">
+                  <p>
+                    Are you sure you want to delete this record from Cheque Verification?
+                  </p>
+                  {deleteTx && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1 text-slate-700">
+                      <div>
+                        <span className="font-semibold">Developer:</span>{" "}
+                        {deleteTx.developer_name || "N/A"}
+                      </div>
+                      {deleteTx.voucher_number && (
+                        <div>
+                          <span className="font-semibold">Voucher No.:</span>{" "}
+                          {deleteTx.voucher_number}
+                        </div>
+                      )}
+                      {deleteTx.cheque_number && (
+                        <div>
+                          <span className="font-semibold">Cheque No.:</span>{" "}
+                          {deleteTx.cheque_number}
+                        </div>
+                      )}
+                      <div>
+                        <span className="font-semibold">Amount:</span>{" "}
+                        {formatCurrency(deleteTx.commission_amount)}
+                      </div>
+                      <div>
+                        <span className="font-semibold">Status:</span>{" "}
+                        {String(deleteTx.workflow_status || "").replace(/_/g, " ").toUpperCase()}
+                      </div>
+                    </div>
+                  )}
+                  {deleteTx?.sales_id && (
+                    <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-2">
+                      Note: This record is already linked to a Sales entry. Deleting it here will
+                      only remove it from Cheque Verification and will not delete the official Sales
+                      record.
+                    </p>
+                  )}
+                </div>
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={isDeletingTx}>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={(e) => {
+                  e.preventDefault()
+                  handleConfirmDeleteTx()
+                }}
+                disabled={isDeletingTx}
+                className="bg-red-600 hover:bg-red-700 text-white"
+              >
+                {isDeletingTx ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin mr-1.5" />
+                    Deleting...
+                  </>
+                ) : (
+                  "Delete Record"
+                )}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
     </div>
   )
 }

@@ -512,13 +512,13 @@ export function AddExpenseRequestModal({
 
       const formattedRemarks = formData.remarks.trim()
         ? JSON.stringify([
-            {
-              remark: formData.remarks.trim(),
-              name: profile?.full_name || "User",
-              uuid: profile?.id || null,
-              date: new Date().toISOString(),
-            },
-          ])
+          {
+            remark: formData.remarks.trim(),
+            name: profile?.full_name || "User",
+            uuid: profile?.id || null,
+            date: new Date().toISOString(),
+          },
+        ])
         : null
 
       if (editRecord) {
@@ -1010,7 +1010,7 @@ export function AddExpenseRequestModal({
                 <div className="border-2 border-dashed border-[#001f3f] rounded-lg p-4 text-center hover:border-blue-400 transition-colors">
                   <input
                     type="file"
-                    accept="image/*,application/pdf"
+                    accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                     multiple
                     onChange={(e) => handleOfficialReceiptUpload(e.target.files)}
                     className="hidden"
@@ -1055,8 +1055,8 @@ export function AddExpenseRequestModal({
               {loading
                 ? "Saving..."
                 : editRecord
-                ? "Update Expense Request"
-                : `Save ${itemRows.length > 1 ? `${itemRows.length} Expense Items` : "Expense Request"}`}
+                  ? "Update Expense Request"
+                  : `Save ${itemRows.length > 1 ? `${itemRows.length} Expense Items` : "Expense Request"}`}
             </Button>
           </div>
         </form>

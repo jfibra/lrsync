@@ -58,6 +58,14 @@ export async function POST(request: NextRequest) {
         typeLabel = secretaryMode ? "Secreatary_PDF_Attachment" : "Accounting_PDF_Attachment";
       } else if (contentType.startsWith("image/")) {
         typeLabel = secretaryMode ? "Secreatary_Image_Attachment" : "Accounting_Image_Attachment";
+      } else if (
+        contentType.includes("spreadsheet") ||
+        contentType.includes("excel") ||
+        /^(xlsx|xls)$/i.test(ext)
+      ) {
+        typeLabel = secretaryMode ? "Secreatary_Excel_Attachment" : "Accounting_Excel_Attachment";
+      } else if (contentType.includes("csv") || /^csv$/i.test(ext)) {
+        typeLabel = secretaryMode ? "Secreatary_CSV_Attachment" : "Accounting_CSV_Attachment";
       }
 
       const now = new Date();
@@ -70,8 +78,12 @@ export async function POST(request: NextRequest) {
       const ss = String(fileDate.getSeconds()).padStart(2, "0");
       const datetime = `${yyyy}${MM}${dd}-${HH}${mm}${ss}`;
 
+      const categorySlug =
+        attachmentType && attachmentType !== "attachment"
+          ? `${String(attachmentType).replace(/[^\w\-]+/g, "_")}_`
+          : "";
       const seq = (Number(existingCount) || 0) + (Number(fileIndex) || 0) + 1;
-      finalFileName = `CR_${safeReport}-${typeLabel}_${seq}-${datetime}.${ext}`;
+      finalFileName = `CR_${safeReport}-${categorySlug}${typeLabel}_${seq}-${datetime}.${ext}`;
       s3Key = `lrsync/commission_report_attachments/${safeArea}/CR_${safeReport}/${finalFileName}`;
     } else if (category === "purchases" || category === "expense-request") {
       const now = new Date();

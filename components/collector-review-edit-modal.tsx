@@ -1014,7 +1014,7 @@ export function CollectorReviewEditModal({
                       <input
                         type="file"
                         multiple
-                        accept="image/*,application/pdf"
+                        accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                         className="hidden"
                         disabled={uploadingFiles || mutatingAttachment}
                         onChange={(e) => {

@@ -270,8 +270,19 @@ export function EditSalesModal({ open, onOpenChange, sale, onSaleUpdated }: Edit
 
   // Validate file type
   const isValidFile = (file: File): boolean => {
-    const validTypes = ["image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp", "application/pdf"]
-    return validTypes.includes(file.type)
+    const validTypes = [
+      "image/jpeg",
+      "image/jpg",
+      "image/png",
+      "image/gif",
+      "image/webp",
+      "application/pdf",
+      "text/csv",
+      "application/csv",
+      "application/vnd.ms-excel",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ]
+    return validTypes.includes(file.type) || /\.(xlsx|xls|csv)$/i.test(file.name)
   }
 
   // Handle file uploads to S3
@@ -280,7 +291,7 @@ export function EditSalesModal({ open, onOpenChange, sale, onSaleUpdated }: Edit
 
     const validFiles = Array.from(files).filter((file) => {
       if (!isValidFile(file)) {
-        alert(`${file.name} is not a valid file type. Only JPEG, PNG, GIF, WebP, and PDF files are allowed.`)
+        alert(`${file.name} is not a valid file type. Only JPEG, PNG, GIF, WebP, PDF, Excel (.xlsx/.xls), and CSV files are allowed.`)
         return false
       }
       return true
@@ -768,7 +779,7 @@ export function EditSalesModal({ open, onOpenChange, sale, onSaleUpdated }: Edit
                       id={upload.id}
                       type="file"
                       multiple
-                      accept="image/*,application/pdf"
+                      accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                       className="hidden"
                       onChange={(e) => handleFileChange(upload.id, e.target.files)}
                       disabled={upload.uploading || !taxMonth || !tinSearch}

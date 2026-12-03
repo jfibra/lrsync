@@ -5,6 +5,7 @@ import "./globals.css"
 import { ThemeProvider } from "@/components/theme-provider"
 import { AuthProvider } from "@/contexts/auth-context"
 import DashboardHeader from "@/components/dashboard-header"
+import { GlobalPasteUploadListener } from "@/components/global-paste-upload-listener"
 
 const inter = Inter({ subsets: ["latin"] })
 
@@ -48,6 +49,7 @@ export default function RootLayout({
           disableTransitionOnChange
         >
           <AuthProvider>
+            <GlobalPasteUploadListener />
             <DashboardHeader />
             <main className="flex min-h-screen flex-col pt-16">
               {/* Added pt-16 to account for fixed header */}

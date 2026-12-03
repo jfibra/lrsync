@@ -138,9 +138,11 @@ export function CreateCommissionVoucherModal({
   const [includeTlShare, setIncludeTlShare] = useState(false)
   const [tlName, setTlName] = useState("")
   const [tlRate, setTlRate] = useState("0.5")
+  const [tlSlipType, setTlSlipType] = useState<VoucherSlipType>("VAT w/ Invoice")
   const [includeUmShare, setIncludeUmShare] = useState(false)
   const [umName, setUmName] = useState("")
   const [umRate, setUmRate] = useState("0.5")
+  const [umSlipType, setUmSlipType] = useState<VoucherSlipType>("VAT w/ Invoice")
 
   // Extra supporting attachments (retained when merged into releases)
   const [extraAttachments, setExtraAttachments] = useState<string[]>([])
@@ -398,7 +400,7 @@ export function CreateCommissionVoucherModal({
     setCommissionStatus("")
   }
 
-  const computeSlipAmounts = (rateStr: string) => {
+  const computeSlipAmounts = (rateStr: string, targetSlipType: VoucherSlipType = slipType) => {
     const comm = Number.parseFloat(amountReleased.replace(/,/g, "")) || 0
     const devRate = Number.parseFloat(developerRate) || 5
     const agRate = Number.parseFloat(rateStr) || 0
@@ -410,7 +412,7 @@ export function CreateCommissionVoucherModal({
     let vatAmount = 0
     let ewtRate = 0
 
-    if (slipType === "VAT without Rate") {
+    if (targetSlipType === "VAT without Rate") {
       if (comm > 0) {
         grossBeforeTax = comm
         total = comm / 1.12
@@ -423,14 +425,14 @@ export function CreateCommissionVoucherModal({
     }
 
     if (comm > 0 && devRate > 0 && agRate > 0) {
-      if (slipType === "VAT w/ Invoice") {
+      if (targetSlipType === "VAT w/ Invoice") {
         const agentGross = (comm * agRate) / devRate
         grossBeforeTax = agentGross
         total = agentGross
         exclusiveOfVat = total / 1.02
         withholdingTax = (total / 1.02) * 0.1
         ewtRate = 10
-      } else if (slipType === "Non-VAT") {
+      } else if (targetSlipType === "Non-VAT") {
         const netOfVat = comm / 1.02
         const agentGross = (netOfVat * agRate) / devRate
         grossBeforeTax = agentGross
@@ -438,7 +440,7 @@ export function CreateCommissionVoucherModal({
         withholdingTax = agentGross * 0.05
         total = agentGross - withholdingTax
         exclusiveOfVat = netOfVat
-      } else if (slipType === "VAT w/o Invoice") {
+      } else if (targetSlipType === "VAT w/o Invoice") {
         const agentGross = (comm * agRate) / devRate
         grossBeforeTax = agentGross
         total = agentGross / 1.12
@@ -461,18 +463,18 @@ export function CreateCommissionVoucherModal({
 
   // Exact Commission Generator formulas applied to the slip
   const calculations = useMemo(
-    () => computeSlipAmounts(agentRate),
+    () => computeSlipAmounts(agentRate, slipType),
     [amountReleased, developerRate, agentRate, slipType]
   )
 
   const tlCalculations = useMemo(
-    () => computeSlipAmounts(tlRate),
-    [amountReleased, developerRate, tlRate, slipType]
+    () => computeSlipAmounts(tlRate, tlSlipType),
+    [amountReleased, developerRate, tlRate, tlSlipType]
   )
 
   const umCalculations = useMemo(
-    () => computeSlipAmounts(umRate),
-    [amountReleased, developerRate, umRate, slipType]
+    () => computeSlipAmounts(umRate, umSlipType),
+    [amountReleased, developerRate, umRate, umSlipType]
   )
 
   const isUnencodedSale = !selectedSale && !editVoucher?.lrsales_id
@@ -536,8 +538,10 @@ export function CreateCommissionVoucherModal({
   const tlVoucherModel: CommissionVoucherData = {
     ...voucherModel,
     voucher_number: `${voucherNumber.trim()}-TL`,
+    slip_type: tlSlipType,
+    developer_rate: tlSlipType === "VAT without Rate" ? 0 : Number.parseFloat(developerRate) || 5,
     agent_name: tlName.trim(),
-    agent_rate: Number.parseFloat(tlRate) || 0,
+    agent_rate: tlSlipType === "VAT without Rate" ? 0 : Number.parseFloat(tlRate) || 0,
     amount_released: tlCalculations.comm,
     total_amount: tlCalculations.total,
     exclusive_of_vat: tlCalculations.exclusiveOfVat,
@@ -551,8 +555,10 @@ export function CreateCommissionVoucherModal({
   const umVoucherModel: CommissionVoucherData = {
     ...voucherModel,
     voucher_number: `${voucherNumber.trim()}-UM`,
+    slip_type: umSlipType,
+    developer_rate: umSlipType === "VAT without Rate" ? 0 : Number.parseFloat(developerRate) || 5,
     agent_name: umName.trim(),
-    agent_rate: Number.parseFloat(umRate) || 0,
+    agent_rate: umSlipType === "VAT without Rate" ? 0 : Number.parseFloat(umRate) || 0,
     amount_released: umCalculations.comm,
     total_amount: umCalculations.total,
     exclusive_of_vat: umCalculations.exclusiveOfVat,
@@ -740,11 +746,11 @@ export function CreateCommissionVoucherModal({
         ...(isEditMode
           ? {}
           : {
-              created_by_uuid: profile?.auth_user_id || profile?.id || null,
-              created_by_name: profile?.full_name || null,
-              created_by_email: profile?.email || null,
-              assigned_area: profile?.assigned_area || null,
-            }),
+            created_by_uuid: profile?.auth_user_id || profile?.id || null,
+            created_by_name: profile?.full_name || null,
+            created_by_email: profile?.email || null,
+            assigned_area: profile?.assigned_area || null,
+          }),
       }
 
       const executeMutation = async (payload: Record<string, any>) => {
@@ -1082,11 +1088,10 @@ export function CreateCommissionVoucherModal({
                         <div
                           key={res.id}
                           onClick={() => handleSelectSale(res)}
-                          className={`flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg border cursor-pointer transition-colors ${
-                            isPicked
-                              ? "bg-sky-50 border-[#0284c7] shadow-sm"
-                              : "bg-white border-slate-200 hover:bg-slate-100/70"
-                          }`}
+                          className={`flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg border cursor-pointer transition-colors ${isPicked
+                            ? "bg-sky-50 border-[#0284c7] shadow-sm"
+                            : "bg-white border-slate-200 hover:bg-slate-100/70"
+                            }`}
                         >
                           <div className="space-y-0.5">
                             <div className="flex items-center gap-2">
@@ -1531,11 +1536,10 @@ export function CreateCommissionVoucherModal({
                           </div>
                         </div>
                         <label
-                          className={`inline-flex items-center gap-1.5 text-white text-xs font-semibold px-3 py-1.5 rounded-lg shadow-sm shrink-0 ${
-                            voucherAttachments.length >= MAX_BONDPAPER_ATTACHMENTS
-                              ? "bg-slate-400 cursor-not-allowed"
-                              : "cursor-pointer bg-[#001f3f] hover:bg-[#001f3f]/90"
-                          }`}
+                          className={`inline-flex items-center gap-1.5 text-white text-xs font-semibold px-3 py-1.5 rounded-lg shadow-sm shrink-0 ${voucherAttachments.length >= MAX_BONDPAPER_ATTACHMENTS
+                            ? "bg-slate-400 cursor-not-allowed"
+                            : "cursor-pointer bg-[#001f3f] hover:bg-[#001f3f]/90"
+                            }`}
                         >
                           <Paperclip className="w-3.5 h-3.5" />
                           <span>
@@ -1548,7 +1552,7 @@ export function CreateCommissionVoucherModal({
                           <input
                             type="file"
                             multiple
-                            accept="application/pdf,image/*"
+                            accept="application/pdf,image/*,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                             className="hidden"
                             disabled={voucherAttachments.length >= MAX_BONDPAPER_ATTACHMENTS}
                             onChange={(e) => {
@@ -1614,11 +1618,10 @@ export function CreateCommissionVoucherModal({
                           </div>
                         </div>
                         <label
-                          className={`inline-flex items-center gap-1.5 text-white text-xs font-semibold px-3 py-1.5 rounded-lg shadow-sm shrink-0 ${
-                            headerAttachments.length >= MAX_BONDPAPER_ATTACHMENTS
-                              ? "bg-slate-400 cursor-not-allowed"
-                              : "cursor-pointer bg-[#0284c7] hover:bg-[#0369a1]"
-                          }`}
+                          className={`inline-flex items-center gap-1.5 text-white text-xs font-semibold px-3 py-1.5 rounded-lg shadow-sm shrink-0 ${headerAttachments.length >= MAX_BONDPAPER_ATTACHMENTS
+                            ? "bg-slate-400 cursor-not-allowed"
+                            : "cursor-pointer bg-[#0284c7] hover:bg-[#0369a1]"
+                            }`}
                         >
                           <Paperclip className="w-3.5 h-3.5" />
                           <span>
@@ -1631,7 +1634,7 @@ export function CreateCommissionVoucherModal({
                           <input
                             type="file"
                             multiple
-                            accept="application/pdf,image/*"
+                            accept="application/pdf,image/*,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                             className="hidden"
                             disabled={headerAttachments.length >= MAX_BONDPAPER_ATTACHMENTS}
                             onChange={(e) => {
@@ -1705,7 +1708,7 @@ export function CreateCommissionVoucherModal({
                         <input
                           type="file"
                           multiple
-                          accept="application/pdf,image/*"
+                          accept="application/pdf,image/*,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                           className="hidden"
                           disabled={uploadingExtra}
                           onChange={(e) => {
@@ -1790,13 +1793,43 @@ export function CreateCommissionVoucherModal({
                                     step="0.01"
                                     value={tlRate}
                                     onChange={(e) => setTlRate(e.target.value)}
+                                    disabled={tlSlipType === "VAT without Rate"}
                                     className="h-8 text-xs"
                                   />
                                 </div>
                               </div>
-                              <div className="flex items-center justify-between text-xs bg-blue-50 rounded px-2.5 py-1.5 text-blue-900">
-                                <span>TL Net Release:</span>
-                                <strong className="text-sm">₱{formatNum(tlCalculations.total)}</strong>
+                              <div>
+                                <Label className="text-[11px] text-slate-600">TL Slip Type &amp; Formula</Label>
+                                <Select
+                                  value={tlSlipType}
+                                  onValueChange={(v) => setTlSlipType(v as VoucherSlipType)}
+                                >
+                                  <SelectTrigger className="h-8 text-xs bg-white">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="VAT w/ Invoice">VAT w/ Invoice (10% EWT)</SelectItem>
+                                    <SelectItem value="Non-VAT">Non-VAT w/ Invoice (5% EWT)</SelectItem>
+                                    <SelectItem value="VAT w/o Invoice">VAT w/o Invoice (12% VAT Ded.)</SelectItem>
+                                    <SelectItem value="Non-VAT w/o Invoice">Non-VAT w/o Invoice (No Tax)</SelectItem>
+                                    <SelectItem value="VAT without Rate">VAT without Rate (÷ 1.12)</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                              <div className="rounded bg-blue-50 px-2.5 py-2 text-blue-900 space-y-1">
+                                <div className="flex items-center justify-between text-xs">
+                                  <span>TL Net Release:</span>
+                                  <strong className="text-sm">₱{formatNum(tlCalculations.total)}</strong>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-blue-700/90 border-t border-blue-200/70 pt-1">
+                                  <span>Gross: ₱{formatNum(tlCalculations.grossBeforeTax)}</span>
+                                  {tlCalculations.withholdingTax > 0 && (
+                                    <span>EWT ({tlCalculations.ewtRate}%): ₱{formatNum(tlCalculations.withholdingTax)}</span>
+                                  )}
+                                  {tlCalculations.vatAmount > 0 && (
+                                    <span>VAT (12%): ₱{formatNum(tlCalculations.vatAmount)}</span>
+                                  )}
+                                </div>
                               </div>
                             </div>
                           )}
@@ -1830,13 +1863,43 @@ export function CreateCommissionVoucherModal({
                                     step="0.01"
                                     value={umRate}
                                     onChange={(e) => setUmRate(e.target.value)}
+                                    disabled={umSlipType === "VAT without Rate"}
                                     className="h-8 text-xs"
                                   />
                                 </div>
                               </div>
-                              <div className="flex items-center justify-between text-xs bg-purple-50 rounded px-2.5 py-1.5 text-purple-900">
-                                <span>UM Net Release:</span>
-                                <strong className="text-sm">₱{formatNum(umCalculations.total)}</strong>
+                              <div>
+                                <Label className="text-[11px] text-slate-600">UM Slip Type &amp; Formula</Label>
+                                <Select
+                                  value={umSlipType}
+                                  onValueChange={(v) => setUmSlipType(v as VoucherSlipType)}
+                                >
+                                  <SelectTrigger className="h-8 text-xs bg-white">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="VAT w/ Invoice">VAT w/ Invoice (10% EWT)</SelectItem>
+                                    <SelectItem value="Non-VAT">Non-VAT w/ Invoice (5% EWT)</SelectItem>
+                                    <SelectItem value="VAT w/o Invoice">VAT w/o Invoice (12% VAT Ded.)</SelectItem>
+                                    <SelectItem value="Non-VAT w/o Invoice">Non-VAT w/o Invoice (No Tax)</SelectItem>
+                                    <SelectItem value="VAT without Rate">VAT without Rate (÷ 1.12)</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                              <div className="rounded bg-purple-50 px-2.5 py-2 text-purple-900 space-y-1">
+                                <div className="flex items-center justify-between text-xs">
+                                  <span>UM Net Release:</span>
+                                  <strong className="text-sm">₱{formatNum(umCalculations.total)}</strong>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-purple-700/90 border-t border-purple-200/70 pt-1">
+                                  <span>Gross: ₱{formatNum(umCalculations.grossBeforeTax)}</span>
+                                  {umCalculations.withholdingTax > 0 && (
+                                    <span>EWT ({umCalculations.ewtRate}%): ₱{formatNum(umCalculations.withholdingTax)}</span>
+                                  )}
+                                  {umCalculations.vatAmount > 0 && (
+                                    <span>VAT (12%): ₱{formatNum(umCalculations.vatAmount)}</span>
+                                  )}
+                                </div>
                               </div>
                             </div>
                           )}
@@ -1891,8 +1954,8 @@ export function CreateCommissionVoucherModal({
                           ? "Updating & Regenerating PDF..."
                           : "Saving & Generating PDF..."
                         : isEditMode
-                        ? "Update Voucher & Regenerate PDF"
-                        : "Save Voucher & Attach PDF"}
+                          ? "Update Voucher & Regenerate PDF"
+                          : "Save Voucher & Attach PDF"}
                     </Button>
                   </div>
                 </div>

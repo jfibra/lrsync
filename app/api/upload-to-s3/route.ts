@@ -47,6 +47,14 @@ export async function POST(request: NextRequest) {
         typeLabel = "Accounting_PDF_Attachment";
       } else if (file.type.startsWith("image/")) {
         typeLabel = "Accounting_Image_Attachment";
+      } else if (
+        file.type.includes("spreadsheet") ||
+        file.type.includes("excel") ||
+        /^(xlsx|xls)$/i.test(ext)
+      ) {
+        typeLabel = "Accounting_Excel_Attachment";
+      } else if (file.type.includes("csv") || /^csv$/i.test(ext)) {
+        typeLabel = "Accounting_CSV_Attachment";
       }
 
       // Add 1 second per file to the base date for unique datetime

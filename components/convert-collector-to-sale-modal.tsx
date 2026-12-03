@@ -713,7 +713,7 @@ export function ConvertCollectorToSaleModal({
                         <input
                           type="file"
                           multiple
-                          accept="image/*,application/pdf"
+                          accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                           className="hidden"
                           onChange={(e) => handleExtraUpload(category, e)}
                           disabled={uploadingKey !== null}

@@ -137,15 +137,15 @@ export function ConvertExpenseToPurchaseModal({
       linkedRequests.length > 0
         ? linkedRequests.reduce((s, r) => s + (Number(r.gross_taxable) || Number(r.amount) || 0), 0)
         : items.reduce((s, it) => s + (Number(it.gross_taxable) || Number(it.amount) || 0), 0) ||
-          Number(invoice.total) ||
-          0
+        Number(invoice.total) ||
+        0
 
     const totalActual =
       linkedRequests.length > 0
         ? linkedRequests.reduce(
-            (s, r) => s + (Number(r.total_actual_amount ?? r.amount ?? r.gross_taxable) || 0),
-            0
-          )
+          (s, r) => s + (Number(r.total_actual_amount ?? r.amount ?? r.gross_taxable) || 0),
+          0
+        )
         : Number(invoice.total) || totalGross
 
     const defaultTaxMonth =
@@ -194,9 +194,8 @@ export function ConvertExpenseToPurchaseModal({
       ? format(new Date(invoice.signed_at), "MMM dd, yyyy hh:mm a")
       : "Approved"
 
-    const autoRemark = `Converted from Approved Expense Invoice #${invoice.invoice_number} (Signed by ${
-      invoice.approved_by_name || "ANTHONY GERARD LEUTERIO"
-    } on ${signedDateStr}). Items: ${itemizedSummaryText}`
+    const autoRemark = `Converted from Approved Expense Invoice #${invoice.invoice_number} (Signed by ${invoice.approved_by_name || "ANTHONY GERARD LEUTERIO"
+      } on ${signedDateStr}). Items: ${itemizedSummaryText}`
 
     setFormData({
       tin: formatTinInput(defaultTin),
@@ -444,13 +443,13 @@ export function ConvertExpenseToPurchaseModal({
       })
       const structuredRemarks = formData.remarks.trim()
         ? JSON.stringify([
-            {
-              remark: formData.remarks.trim(),
-              name: profile?.full_name || "Accounting",
-              uuid: profile?.id || null,
-              date: new Date().toISOString(),
-            },
-          ])
+          {
+            remark: formData.remarks.trim(),
+            name: profile?.full_name || "Accounting",
+            uuid: profile?.id || null,
+            date: new Date().toISOString(),
+          },
+        ])
         : null
 
       // Insert 1 combined record into public.purchases
@@ -873,7 +872,7 @@ export function ConvertExpenseToPurchaseModal({
             <div className="border-2 border-dashed border-[#001f3f] rounded-lg p-3 text-center hover:border-blue-400 transition-colors">
               <input
                 type="file"
-                accept="image/*,application/pdf"
+                accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                 multiple
                 onChange={(e) => handleOfficialReceiptUpload(e.target.files)}
                 className="hidden"

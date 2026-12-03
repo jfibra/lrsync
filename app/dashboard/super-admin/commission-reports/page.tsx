@@ -177,7 +177,8 @@ export default function SuperAdminCommissionReportsPage() {
   // For Upload Attachments modal
   const [uploadModalOpen, setUploadModalOpen] = useState(false)
   const [uploadReport, setUploadReport] = useState<CommissionReport | null>(null)
-  const [selectedFiles, setSelectedFiles] = useState<File[]>([])
+  const [uploadCategory, setUploadCategory] = useState<string>("proof_of_transfer")
+  const [selectedFiles, setSelectedFiles] = useState<Array<{ file: File; category: string }>>([])
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
   const [assignedAreas, setAssignedAreas] = useState<string[]>([])
@@ -354,14 +355,35 @@ export default function SuperAdminCommissionReportsPage() {
     handleFiles(files)
   }
 
+  const ATTACHMENT_CATEGORIES = [
+    { value: "2307", label: "BIR Form 2307" },
+    { value: "invoice", label: "Invoice" },
+    { value: "proof_of_transfer", label: "Proof of Transfer (POT)" },
+    { value: "other", label: "Other" },
+  ]
+
+  const getCategoryLabel = (val?: string) =>
+    ATTACHMENT_CATEGORIES.find((c) => c.value === val)?.label || val || "Uncategorized"
+
   const handleFiles = (files: File[]) => {
-    const allowed = files.filter((file) => file.type.startsWith("image/") || file.type === "application/pdf")
+    const allowed = files.filter(
+      (file) =>
+        file.type.startsWith("image/") ||
+        file.type === "application/pdf" ||
+        file.type.includes("spreadsheet") ||
+        file.type.includes("excel") ||
+        file.type.includes("csv") ||
+        /\.(xlsx|xls|csv)$/i.test(file.name)
+    )
     if (allowed.length !== files.length) {
-      setUploadError("Only image and PDF files are allowed.")
+      setUploadError("Only image, PDF, Excel (.xlsx/.xls), and CSV files are allowed.")
     } else {
       setUploadError(null)
     }
-    setSelectedFiles((prev) => [...prev, ...allowed])
+    setSelectedFiles((prev) => [
+      ...prev,
+      ...allowed.map((file) => ({ file, category: uploadCategory })),
+    ])
   }
 
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -372,6 +394,12 @@ export default function SuperAdminCommissionReportsPage() {
 
   const handleRemoveFile = (idx: number) => {
     setSelectedFiles((prev) => prev.filter((_, i) => i !== idx))
+  }
+
+  const handleUpdateFileCategory = (idx: number, category: string) => {
+    setSelectedFiles((prev) =>
+      prev.map((item, i) => (i === idx ? { ...item, category } : item))
+    )
   }
 
   const handleUpload = async () => {
@@ -386,11 +414,11 @@ export default function SuperAdminCommissionReportsPage() {
       const existingData = uploadReport.accounting_pot ? JSON.parse(uploadReport.accounting_pot) : []
       const existingCount = Array.isArray(existingData) ? existingData.length : 0
 
-      const successfulUploads: { name: string; url: string }[] = []
+      const successfulUploads: { name: string; url: string; category: string; categoryLabel: string }[] = []
       const failedUploads: { name: string }[] = []
 
       for (let i = 0; i < selectedFiles.length; i++) {
-        const file = selectedFiles[i]
+        const { file, category } = selectedFiles[i]
         try {
           const presignedRes = await fetch("/api/get-s3-upload-url", {
             method: "POST",
@@ -399,6 +427,7 @@ export default function SuperAdminCommissionReportsPage() {
               fileName: file.name,
               fileType: file.type || "application/octet-stream",
               category: "commission-report",
+              attachmentType: category,
               reportNumber: report_number,
               assignedArea: assigned_area,
               existingCount: existingCount,
@@ -426,7 +455,12 @@ export default function SuperAdminCommissionReportsPage() {
             throw new Error(`S3 upload failed with status ${s3Res.status}`)
           }
 
-          successfulUploads.push({ name: fileName, url: publicUrl })
+          successfulUploads.push({
+            name: fileName,
+            url: publicUrl,
+            category,
+            categoryLabel: getCategoryLabel(category),
+          })
         } catch (fileErr) {
           console.error(`Failed to upload ${file.name}:`, fileErr)
           failedUploads.push({ name: file.name })
@@ -441,6 +475,8 @@ export default function SuperAdminCommissionReportsPage() {
         const fileData = successfulUploads.map((file: any) => ({
           name: file.name,
           url: file.url,
+          category: file.category,
+          categoryLabel: file.categoryLabel,
           uploadedAt: new Date().toISOString(),
         }))
 
@@ -1977,7 +2013,28 @@ export default function SuperAdminCommissionReportsPage() {
               <p className="text-sm text-[#001f3f]">
                 <strong>Report #{uploadReport?.report_number}</strong>
               </p>
-              <p className="text-xs text-gray-600">Files will be uploaded to our server and made publicly viewable</p>
+              <p className="text-xs text-gray-600">Select a category below, then pick, drag-drop, or paste (Ctrl+V) files</p>
+            </div>
+
+            <div className="mb-3">
+              <p className="text-xs font-semibold text-[#001f3f] mb-1.5">Attachment Category:</p>
+              <div className="grid grid-cols-2 gap-1.5">
+                {ATTACHMENT_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.value}
+                    type="button"
+                    disabled={uploading}
+                    onClick={() => setUploadCategory(cat.value)}
+                    className={`px-2.5 py-1.5 rounded-md text-xs font-medium border transition text-left ${
+                      uploadCategory === cat.value
+                        ? "bg-[#4284f2] text-white border-[#4284f2] shadow-sm"
+                        : "bg-white text-gray-700 border-gray-200 hover:bg-blue-50"
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div
@@ -1993,11 +2050,11 @@ export default function SuperAdminCommissionReportsPage() {
               <p className={`font-medium mb-1 ${uploading ? "text-gray-500" : "text-[#001f3f]"}`}>
                 {uploading ? "Uploading..." : "Click to select files or drag and drop here"}
               </p>
-              <p className="text-xs text-gray-500">Only image or PDF files are allowed.</p>
+              <p className="text-xs text-gray-500">Only image, PDF, Excel (.xlsx/.xls), or CSV files are allowed.</p>
               <input
                 id="file-upload-input"
                 type="file"
-                accept="image/*,application/pdf"
+                accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                 multiple
                 className="hidden"
                 onChange={handleFileInput}
@@ -2011,19 +2068,31 @@ export default function SuperAdminCommissionReportsPage() {
               <div className="mb-4">
                 <p className="text-sm text-[#001f3f] font-medium mb-2">Selected Files ({selectedFiles.length}):</p>
                 <div className="max-h-32 overflow-y-auto">
-                  <ul className="space-y-1">
-                    {selectedFiles.map((file, idx) => (
-                      <li key={idx} className="flex items-center justify-between bg-blue-100 rounded px-3 py-2">
+                  <ul className="space-y-1.5">
+                    {selectedFiles.map((item, idx) => (
+                      <li key={idx} className="flex items-center justify-between gap-2 bg-blue-100 rounded px-3 py-2">
                         <div className="flex items-center gap-2 flex-1 min-w-0">
                           <FileText className="h-4 w-4 text-blue-600 flex-shrink-0" />
-                          <span className="truncate text-sm text-[#001f3f]">{file.name}</span>
+                          <span className="truncate text-sm text-[#001f3f]">{item.file.name}</span>
                           <span className="text-xs text-gray-500 flex-shrink-0">
-                            ({(file.size / 1024 / 1024).toFixed(2)} MB)
+                            ({(item.file.size / 1024 / 1024).toFixed(2)} MB)
                           </span>
                         </div>
+                        <select
+                          value={item.category}
+                          disabled={uploading}
+                          onChange={(e) => handleUpdateFileCategory(idx, e.target.value)}
+                          className="text-xs bg-white border border-blue-300 rounded px-1.5 py-1 text-[#001f3f] shrink-0"
+                        >
+                          {ATTACHMENT_CATEGORIES.map((cat) => (
+                            <option key={cat.value} value={cat.value}>
+                              {cat.label}
+                            </option>
+                          ))}
+                        </select>
                         {!uploading && (
                           <button
-                            className="ml-2 text-red-500 hover:text-red-700 flex-shrink-0"
+                            className="text-red-500 hover:text-red-700 flex-shrink-0"
                             onClick={() => handleRemoveFile(idx)}
                           >
                             <X className="h-4 w-4" />

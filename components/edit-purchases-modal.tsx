@@ -547,7 +547,7 @@ export function EditPurchasesModal({ open, onOpenChange, purchase, onPurchaseUpd
             >
               <input
                 type="file"
-                accept="image/*,application/pdf"
+                accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                 multiple
                 onChange={(e) => handleOfficialReceiptUpload(e.target.files)}
                 className="hidden"

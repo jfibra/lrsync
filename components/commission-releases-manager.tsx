@@ -633,7 +633,7 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
         ref={potInputRef}
         type="file"
         multiple
-        accept="image/*,application/pdf"
+        accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
         className="hidden"
         onChange={(e) => handleAddPotFiles(e.target.files)}
       />

@@ -1059,7 +1059,7 @@ export function SmartBatchUploadModal({
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept="image/*,application/pdf"
+                accept="image/*,application/pdf,.xls,.xlsx,.csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
                 className="hidden"
                 disabled={compressing || saving}
                 onChange={(e) => handleFilesSelected(e.target.files)}
