@@ -20,7 +20,15 @@ import {
   FileText,
   Download,
   RotateCcw,
+  Mail,
+  History,
+  Paperclip,
 } from "lucide-react"
+import { toast } from "sonner"
+import {
+  SendCommissionReleaseEmailModal,
+  type ReleaseEmailHistoryItem,
+} from "@/components/send-commission-release-email-modal"
 import { format } from "date-fns"
 import { useAuth } from "@/contexts/auth-context"
 import { supabase } from "@/lib/supabase/client"
@@ -39,10 +47,53 @@ export interface PotFileItem {
   uploaded_at: string
 }
 
+export type ReleaseStatus = "for_invoice_issuance" | "for_approval" | "approved"
+
+export interface ReleaseStatusHistoryItem {
+  id: string
+  from_status: string
+  to_status: string
+  changed_by_name: string
+  changed_by_email?: string | null
+  changed_by_uuid?: string | null
+  changed_at: string
+}
+
+export const RELEASE_STATUS_META: Record<
+  ReleaseStatus,
+  { label: string; badgeClass: string }
+> = {
+  for_invoice_issuance: {
+    label: "For Invoice Issuance",
+    badgeClass: "bg-amber-50 text-amber-800 border-amber-300",
+  },
+  for_approval: {
+    label: "For Approval",
+    badgeClass: "bg-sky-50 text-sky-800 border-sky-300",
+  },
+  approved: {
+    label: "Approved",
+    badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-300",
+  },
+}
+
+export function normalizeReleaseStatus(raw?: string | null): ReleaseStatus {
+  const s = String(raw || "").trim().toLowerCase()
+  if (s === "approved") return "approved"
+  if (s === "for_approval") return "for_approval"
+  return "for_invoice_issuance"
+}
+
 export interface CommissionReleaseRecord {
   id: string
   title: string
   remarks?: string | null
+  team_name?: string | null
+  team_leader_name?: string | null
+  team_leader_email?: string | null
+  status?: ReleaseStatus | string | null
+  status_history?: ReleaseStatusHistoryItem[]
+  email_history?: ReleaseEmailHistoryItem[]
   voucher_ids: string[]
   voucher_numbers: string[]
   total_gross_comm: number
@@ -65,13 +116,17 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
   const [releases, setReleases] = useState<CommissionReleaseRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [searchTerm, setSearchTerm] = useState("")
+  const [filterStatus, setFilterStatus] = useState("all")
   const [filterPotStatus, setFilterPotStatus] = useState("all")
+  const [filterTeam, setFilterTeam] = useState("all")
   const [filterArea, setFilterArea] = useState("all")
   const [filterYear, setFilterYear] = useState("all")
   const [filterMonths, setFilterMonths] = useState<string[]>([])
   const [currentPage, setCurrentPage] = useState(1)
   const [pageSize, setPageSize] = useState(15)
   const [selectedRelease, setSelectedRelease] = useState<CommissionReleaseRecord | null>(null)
+  const [emailModalRelease, setEmailModalRelease] = useState<CommissionReleaseRecord | null>(null)
+  const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null)
   const [uploadingPot, setUploadingPot] = useState(false)
   const potInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -89,6 +144,9 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
       if (!error && data) {
         let rows = (data as any[]).map((r) => ({
           ...r,
+          status: normalizeReleaseStatus(r.status),
+          status_history: Array.isArray(r.status_history) ? r.status_history : [],
+          email_history: Array.isArray(r.email_history) ? r.email_history : [],
           pot_files: Array.isArray(r.pot_files) ? r.pot_files : [],
           voucher_ids: Array.isArray(r.voucher_ids) ? r.voucher_ids : [],
           voucher_numbers: Array.isArray(r.voucher_numbers) ? r.voucher_numbers : [],
@@ -129,31 +187,124 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
     return Array.from(set).sort((a, b) => a.localeCompare(b))
   }, [releases])
 
+  const availableTeams = useMemo(() => {
+    const set = new Set<string>()
+    releases.forEach((r) => {
+      if (r.team_name?.trim()) set.add(r.team_name.trim())
+    })
+    return Array.from(set).sort((a, b) => a.localeCompare(b))
+  }, [releases])
+
   const activeFilterCount = useMemo(() => {
     let c = 0
     if (searchTerm.trim()) c++
+    if (filterStatus !== "all") c++
     if (filterPotStatus !== "all") c++
+    if (filterTeam !== "all") c++
     if (filterArea !== "all") c++
     if (filterYear !== "all") c++
     if (filterMonths.length > 0 && filterMonths.length < 12) c++
     return c
-  }, [searchTerm, filterPotStatus, filterArea, filterYear, filterMonths])
+  }, [searchTerm, filterStatus, filterPotStatus, filterTeam, filterArea, filterYear, filterMonths])
 
   const resetFilters = () => {
     setSearchTerm("")
+    setFilterStatus("all")
     setFilterPotStatus("all")
+    setFilterTeam("all")
     setFilterArea("all")
     setFilterYear("all")
     setFilterMonths([])
     setCurrentPage(1)
   }
 
+  const handleStatusChange = async (release: CommissionReleaseRecord, nextStatus: ReleaseStatus) => {
+    if (isReadOnly) return
+    const prevStatus = normalizeReleaseStatus(release.status)
+    if (prevStatus === nextStatus) return
+
+    setUpdatingStatusId(release.id)
+    try {
+      const historyEntry: ReleaseStatusHistoryItem = {
+        id:
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        from_status: prevStatus,
+        to_status: nextStatus,
+        changed_by_name: profile?.full_name || profile?.email || "Admin",
+        changed_by_email: profile?.email || null,
+        changed_by_uuid: profile?.id || null,
+        changed_at: new Date().toISOString(),
+      }
+
+      const nextHistory = [historyEntry, ...(release.status_history || [])]
+
+      const { error } = await supabase
+        .from("commission_releases")
+        .update({
+          status: nextStatus,
+          status_history: nextHistory,
+        })
+        .eq("id", release.id)
+
+      if (error) {
+        if (/column .* does not exist/i.test(error.message || "")) {
+          toast.error("Please run migration 39 (status & history columns) in Supabase SQL Editor first.")
+          return
+        }
+        throw error
+      }
+
+      setReleases((prev) =>
+        prev.map((item) =>
+          item.id === release.id
+            ? { ...item, status: nextStatus, status_history: nextHistory }
+            : item
+        )
+      )
+      setSelectedRelease((prev) =>
+        prev && prev.id === release.id
+          ? { ...prev, status: nextStatus, status_history: nextHistory }
+          : prev
+      )
+
+      if (profile?.id) {
+        await logNotification(supabase, {
+          action: "commission_release_status_updated",
+          description: `Changed Commission Release "${release.title}" status from "${RELEASE_STATUS_META[prevStatus].label}" to "${RELEASE_STATUS_META[nextStatus].label}"`,
+          ip_address: null,
+          location: null,
+          meta: JSON.stringify({
+            release_id: release.id,
+            title: release.title,
+            from_status: prevStatus,
+            to_status: nextStatus,
+          }),
+          user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
+          user_email: profile.email || "",
+          user_name: profile.full_name || profile.email || "Admin",
+          user_uuid: profile.id,
+        })
+      }
+
+      toast.success(`Status updated to ${RELEASE_STATUS_META[nextStatus].label}`)
+    } catch (err: any) {
+      console.error("Failed to update release status:", err)
+      toast.error(err?.message || "Failed to update status")
+    } finally {
+      setUpdatingStatusId(null)
+    }
+  }
+
   const filteredReleases = useMemo(() => {
     const q = searchTerm.trim().toLowerCase()
     return releases.filter((r) => {
+      if (filterStatus !== "all" && normalizeReleaseStatus(r.status) !== filterStatus) return false
       if (filterPotStatus === "has_pot" && (!r.pot_files || r.pot_files.length === 0)) return false
       if (filterPotStatus === "no_pot" && r.pot_files && r.pot_files.length > 0) return false
       if (filterPotStatus === "has_pdf" && !r.combined_pdf_url) return false
+      if (filterTeam !== "all" && (r.team_name || "").trim() !== filterTeam) return false
       if (filterArea !== "all" && (r.assigned_area || "").trim() !== filterArea) return false
 
       if (filterYear !== "all" || (filterMonths.length > 0 && filterMonths.length < 12)) {
@@ -171,15 +322,18 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
         const m2 = (r.remarks || "").toLowerCase().includes(q)
         const m3 = (r.voucher_numbers || []).some((vn) => vn.toLowerCase().includes(q))
         const m4 = (r.created_by_name || "").toLowerCase().includes(q)
-        if (!m1 && !m2 && !m3 && !m4) return false
+        const m5 = (r.team_name || "").toLowerCase().includes(q)
+        const m6 = (r.team_leader_name || "").toLowerCase().includes(q)
+        const m7 = (r.team_leader_email || "").toLowerCase().includes(q)
+        if (!m1 && !m2 && !m3 && !m4 && !m5 && !m6 && !m7) return false
       }
       return true
     })
-  }, [releases, searchTerm, filterPotStatus, filterArea, filterYear, filterMonths])
+  }, [releases, searchTerm, filterStatus, filterPotStatus, filterTeam, filterArea, filterYear, filterMonths])
 
   useEffect(() => {
     setCurrentPage(1)
-  }, [searchTerm, filterPotStatus, filterArea, filterYear, filterMonths, pageSize])
+  }, [searchTerm, filterStatus, filterPotStatus, filterTeam, filterArea, filterYear, filterMonths, pageSize])
 
   const paginatedReleases = useMemo(() => {
     const totalPages = Math.max(1, Math.ceil(filteredReleases.length / pageSize))
@@ -434,10 +588,36 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
               <Input
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search release title, remarks, voucher #, or admin..."
+                placeholder="Search title, team, team leader, remarks, voucher #, or admin..."
                 className="pl-9 bg-white text-[#001f3f] border-slate-300"
               />
             </div>
+            {availableTeams.length > 0 && (
+              <Select value={filterTeam} onValueChange={setFilterTeam}>
+                <SelectTrigger className="w-full md:w-48 bg-white text-[#001f3f] border-slate-300">
+                  <SelectValue placeholder="All Teams" />
+                </SelectTrigger>
+                <SelectContent className="bg-white">
+                  <SelectItem value="all">All Teams ({availableTeams.length})</SelectItem>
+                  {availableTeams.map((t) => (
+                    <SelectItem key={t} value={t}>
+                      {t}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+            <Select value={filterStatus} onValueChange={setFilterStatus}>
+              <SelectTrigger className="w-full md:w-48 bg-white text-[#001f3f] border-slate-300">
+                <SelectValue placeholder="All Statuses" />
+              </SelectTrigger>
+              <SelectContent className="bg-white">
+                <SelectItem value="all">All Statuses</SelectItem>
+                <SelectItem value="for_invoice_issuance">For Invoice Issuance</SelectItem>
+                <SelectItem value="for_approval">For Approval</SelectItem>
+                <SelectItem value="approved">Approved</SelectItem>
+              </SelectContent>
+            </Select>
             <Select value={filterPotStatus} onValueChange={setFilterPotStatus}>
               <SelectTrigger className="w-full md:w-48 bg-white text-[#001f3f] border-slate-300">
                 <SelectValue placeholder="POT / PDF Status" />
@@ -503,6 +683,8 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
               <TableHeader>
                 <TableRow className="bg-[#001f3f] hover:bg-[#001f3f]">
                   <TableHead className="text-white font-semibold">Release Title</TableHead>
+                  <TableHead className="text-white font-semibold">Team &amp; Team Leader</TableHead>
+                  <TableHead className="text-white font-semibold">Status</TableHead>
                   <TableHead className="text-white font-semibold">Vouchers Included</TableHead>
                   <TableHead className="text-white font-semibold text-right">Total Gross Comm.</TableHead>
                   <TableHead className="text-white font-semibold text-right">Total Net Comm.</TableHead>
@@ -515,13 +697,13 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
               <TableBody>
                 {loading ? (
                   <TableRow>
-                    <TableCell colSpan={8} className="text-center py-12 text-slate-500">
+                    <TableCell colSpan={10} className="text-center py-12 text-slate-500">
                       Loading commission releases...
                     </TableCell>
                   </TableRow>
                 ) : paginatedReleases.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={8} className="text-center py-12 text-slate-500">
+                    <TableCell colSpan={10} className="text-center py-12 text-slate-500">
                       No commission releases found. Highlight vouchers on the Vouchers page and click &ldquo;Merge into Release&rdquo;.
                     </TableCell>
                   </TableRow>
@@ -539,6 +721,63 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                             {r.remarks}
                           </div>
                         )}
+                      </TableCell>
+                      <TableCell>
+                        {r.team_name || r.team_leader_name || r.team_leader_email ? (
+                          <div className="space-y-0.5 max-w-[220px]">
+                            {r.team_name && (
+                              <Badge
+                                variant="outline"
+                                className="text-[11px] font-semibold border-indigo-200 bg-indigo-50 text-indigo-800"
+                              >
+                                {r.team_name}
+                              </Badge>
+                            )}
+                            {r.team_leader_name && (
+                              <div className="text-xs font-medium text-slate-800 truncate">
+                                {r.team_leader_name}
+                              </div>
+                            )}
+                            {r.team_leader_email && (
+                              <div className="text-[11px] text-slate-500 truncate">
+                                {r.team_leader_email}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-400">—</span>
+                        )}
+                      </TableCell>
+                      <TableCell onClick={(e) => e.stopPropagation()}>
+                        {(() => {
+                          const st = normalizeReleaseStatus(r.status)
+                          const meta = RELEASE_STATUS_META[st]
+                          if (isReadOnly) {
+                            return (
+                              <Badge variant="outline" className={`text-[11px] font-semibold ${meta.badgeClass}`}>
+                                {meta.label}
+                              </Badge>
+                            )
+                          }
+                          return (
+                            <Select
+                              value={st}
+                              disabled={updatingStatusId === r.id}
+                              onValueChange={(val) => handleStatusChange(r, val as ReleaseStatus)}
+                            >
+                              <SelectTrigger
+                                className={`h-7 text-[11px] font-semibold w-[165px] ${meta.badgeClass}`}
+                              >
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent className="bg-white">
+                                <SelectItem value="for_invoice_issuance">For Invoice Issuance</SelectItem>
+                                <SelectItem value="for_approval">For Approval</SelectItem>
+                                <SelectItem value="approved">Approved</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          )
+                        })()}
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap gap-1 max-w-[220px]">
@@ -588,6 +827,23 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                       </TableCell>
                       <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-1.5">
+                          {!isReadOnly && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setEmailModalRelease(r)}
+                              className="h-7 text-xs border-sky-500 text-sky-700 hover:bg-sky-50 bg-white"
+                              title="Send release documents to team via email"
+                            >
+                              <Mail className="w-3.5 h-3.5 mr-1" />
+                              Email
+                              {(r.email_history?.length || 0) > 0 && (
+                                <span className="ml-1 rounded-full bg-sky-100 px-1.5 text-[10px] font-bold text-sky-800">
+                                  {r.email_history?.length}
+                                </span>
+                              )}
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="outline"
@@ -702,6 +958,49 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                     {(selectedRelease.combined_pdf_url ? 1 : 0) + (selectedRelease.pot_files?.length || 0)})
                   </Button>
                 )}
+                {!isReadOnly && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => setEmailModalRelease(selectedRelease)}
+                    className="ml-2 h-8 text-xs bg-[#001f3f] hover:bg-[#003366] text-white font-semibold"
+                  >
+                    <Mail className="w-3.5 h-3.5 mr-1.5" />
+                    Send to Team ({selectedRelease.email_history?.length || 0})
+                  </Button>
+                )}
+              </div>
+
+              {/* Status Bar inside Details Modal */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                <div className="text-xs font-semibold text-slate-600">Release Status</div>
+                {(() => {
+                  const st = normalizeReleaseStatus(selectedRelease.status)
+                  const meta = RELEASE_STATUS_META[st]
+                  if (isReadOnly) {
+                    return (
+                      <Badge variant="outline" className={`text-xs font-semibold ${meta.badgeClass}`}>
+                        {meta.label}
+                      </Badge>
+                    )
+                  }
+                  return (
+                    <Select
+                      value={st}
+                      disabled={updatingStatusId === selectedRelease.id}
+                      onValueChange={(val) => handleStatusChange(selectedRelease, val as ReleaseStatus)}
+                    >
+                      <SelectTrigger className={`h-8 text-xs font-semibold w-[195px] ${meta.badgeClass}`}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent className="bg-white">
+                        <SelectItem value="for_invoice_issuance">For Invoice Issuance</SelectItem>
+                        <SelectItem value="for_approval">For Approval</SelectItem>
+                        <SelectItem value="approved">Approved</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  )
+                })()}
               </div>
 
               {/* Title Box */}
@@ -714,6 +1013,38 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                   <div className="text-xs text-slate-500 mt-1">{selectedRelease.remarks}</div>
                 )}
               </div>
+
+              {/* Team & Team Leader Box (if present) */}
+              {(selectedRelease.team_name ||
+                selectedRelease.team_leader_name ||
+                selectedRelease.team_leader_email) && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-lg border border-indigo-200 bg-indigo-50/50 px-3.5 py-2.5 text-xs">
+                  <div>
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-indigo-700 block">
+                      Team
+                    </span>
+                    <span className="font-semibold text-[#001f3f]">
+                      {selectedRelease.team_name || "—"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-indigo-700 block">
+                      Team Leader
+                    </span>
+                    <span className="font-medium text-slate-800">
+                      {selectedRelease.team_leader_name || "—"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-indigo-700 block">
+                      Team Leader Email
+                    </span>
+                    <span className="text-slate-700 break-all">
+                      {selectedRelease.team_leader_email || "—"}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {/* Total Gross Comm. & Total Net Comm. */}
               <div className="flex flex-wrap items-start gap-10 pt-1">
@@ -789,10 +1120,120 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                   </Table>
                 </div>
               </div>
+
+              {/* Status Change History */}
+              <div className="space-y-2 pt-2 border-t border-slate-200">
+                <h3 className="text-sm font-bold text-[#001f3f] flex items-center gap-1.5">
+                  <History className="w-4 h-4 text-[#3c8dbc]" />
+                  Status Change History ({selectedRelease.status_history?.length || 0})
+                </h3>
+                {!selectedRelease.status_history || selectedRelease.status_history.length === 0 ? (
+                  <p className="text-xs text-slate-400">No status changes recorded yet.</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                    {selectedRelease.status_history.map((sh) => {
+                      const fromLabel =
+                        RELEASE_STATUS_META[normalizeReleaseStatus(sh.from_status)]?.label || sh.from_status
+                      const toLabel =
+                        RELEASE_STATUS_META[normalizeReleaseStatus(sh.to_status)]?.label || sh.to_status
+                      return (
+                        <div
+                          key={sh.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
+                        >
+                          <div>
+                            <span className="font-semibold text-slate-700">{sh.changed_by_name}</span>{" "}
+                            changed status from{" "}
+                            <span className="font-medium text-slate-600">{fromLabel}</span> →{" "}
+                            <span className="font-bold text-[#001f3f]">{toLabel}</span>
+                          </div>
+                          <span className="text-[11px] text-slate-500">
+                            {sh.changed_at ? new Date(sh.changed_at).toLocaleString() : ""}
+                          </span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Sent Email History */}
+              <div className="space-y-2 pt-2 border-t border-slate-200">
+                <h3 className="text-sm font-bold text-[#001f3f] flex items-center gap-1.5">
+                  <Mail className="w-4 h-4 text-[#3c8dbc]" />
+                  Sent Email History ({selectedRelease.email_history?.length || 0})
+                </h3>
+                {!selectedRelease.email_history || selectedRelease.email_history.length === 0 ? (
+                  <p className="text-xs text-slate-400">No emails sent for this release yet.</p>
+                ) : (
+                  <div className="space-y-2 max-h-52 overflow-y-auto">
+                    {selectedRelease.email_history.map((eh) => (
+                      <div
+                        key={eh.id}
+                        className="rounded-md border border-slate-200 bg-slate-50 p-3 text-xs space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-[#001f3f]">{eh.subject}</span>
+                          <span className="text-[11px] text-slate-500">
+                            {eh.sent_at ? new Date(eh.sent_at).toLocaleString() : ""}
+                          </span>
+                        </div>
+                        <div className="text-slate-700">
+                          <span className="font-semibold">Sent By:</span> {eh.sender_user_name}{" "}
+                          <span className="text-slate-500">
+                            (SMTP: <strong className="text-emerald-700">{eh.sent_from_email}</strong>)
+                          </span>
+                        </div>
+                        <div className="text-slate-700">
+                          <span className="font-semibold">To:</span>{" "}
+                          {eh.to_name ? `${eh.to_name} ` : ""}
+                          &lt;{(eh.to_emails || []).join(", ")}&gt;
+                          {eh.cc_emails && eh.cc_emails.length > 0 && (
+                            <span className="text-slate-500"> · CC: {eh.cc_emails.join(", ")}</span>
+                          )}
+                        </div>
+                        {eh.attachments_sent && eh.attachments_sent.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {eh.attachments_sent.map((att, idx) => (
+                              <Badge
+                                key={`${att}-${idx}`}
+                                variant="outline"
+                                className="text-[10px] bg-white border-slate-300 text-slate-700"
+                              >
+                                <Paperclip className="w-2.5 h-2.5 mr-1" />
+                                {att}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </DialogContent>
       </Dialog>
+
+      {/* Send Commission Release Email Modal */}
+      {!isReadOnly && (
+        <SendCommissionReleaseEmailModal
+          open={Boolean(emailModalRelease)}
+          release={emailModalRelease}
+          onClose={() => setEmailModalRelease(null)}
+          onEmailSent={(releaseId, updatedHistory) => {
+            setReleases((prev) =>
+              prev.map((item) =>
+                item.id === releaseId ? { ...item, email_history: updatedHistory } : item
+              )
+            )
+            setSelectedRelease((prev) =>
+              prev && prev.id === releaseId ? { ...prev, email_history: updatedHistory } : prev
+            )
+          }}
+        />
+      )}
     </div>
   )
 }
