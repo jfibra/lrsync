@@ -305,9 +305,13 @@ export function SendCommissionReleaseEmailModal({
       if (Array.isArray(release.pot_files)) {
         for (const pf of release.pot_files) {
           if (selectedPotIds.includes(pf.id) && pf.url) {
+            const rawName = pf.filename || pf.url
+            const cleanName = decodeURIComponent(
+              String(rawName).split("?")[0].split("/").pop() || "POT_Attachment.pdf"
+            )
             remoteAttachments.push({
               url: pf.url,
-              filename: pf.filename || "POT_Attachment.pdf",
+              filename: cleanName,
             })
           }
         }
@@ -554,7 +558,16 @@ export function SendCommissionReleaseEmailModal({
                         }}
                       />
                       <FileText className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      <span className="truncate">{pf.filename || "POT Attachment"}</span>
+                      <span className="truncate">
+                        {(() => {
+                          const raw = pf.filename || pf.url || "POT Attachment"
+                          try {
+                            return decodeURIComponent(String(raw).split("?")[0].split("/").pop() || raw)
+                          } catch {
+                            return String(raw).split("?")[0].split("/").pop() || raw
+                          }
+                        })()}
+                      </span>
                       <Badge variant="outline" className="ml-auto text-[10px] bg-emerald-50 text-emerald-700 border-emerald-200">
                         POT File
                       </Badge>

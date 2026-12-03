@@ -188,6 +188,18 @@ export async function POST(request: NextRequest) {
     }> = []
     const attachmentNamesSent: string[] = []
 
+    const sanitizeFilename = (raw?: string | null, fallback = "attachment.pdf"): string => {
+      if (!raw) return fallback
+      let base = String(raw).split("?")[0].split("/").pop() || fallback
+      try {
+        base = decodeURIComponent(base)
+      } catch {
+        // ignore malformed URI sequences
+      }
+      base = base.replace(/[^\w.\- ()]/g, "_").trim()
+      return base || fallback
+    }
+
     for (const remote of remoteAttachments) {
       if (!remote?.url) continue
       try {
@@ -195,8 +207,7 @@ export async function POST(request: NextRequest) {
         const res = await fetch(resolvedUrl)
         if (!res.ok) continue
         const arrBuf = await res.arrayBuffer()
-        const filename =
-          (remote.filename || resolvedUrl.split("?")[0].split("/").pop() || "attachment.pdf").trim()
+        const filename = sanitizeFilename(remote.filename || resolvedUrl, "attachment.pdf")
         nodemailerAttachments.push({
           filename,
           content: Buffer.from(arrBuf),
@@ -210,12 +221,13 @@ export async function POST(request: NextRequest) {
 
     for (const extra of extraAttachments) {
       if (!extra?.filename || !extra?.content) continue
+      const safeName = sanitizeFilename(extra.filename, "attachment")
       nodemailerAttachments.push({
-        filename: extra.filename,
+        filename: safeName,
         content: Buffer.from(extra.content, "base64"),
         contentType: extra.contentType || undefined,
       })
-      attachmentNamesSent.push(extra.filename)
+      attachmentNamesSent.push(safeName)
     }
 
     const statusLabels: Record<string, string> = {
@@ -237,10 +249,12 @@ export async function POST(request: NextRequest) {
       senderName,
     })
 
-    await sendMailWithSmtp(smtpConfig, {
+    const sendResult = await sendMailWithSmtp(smtpConfig, {
       to: toList,
       subject,
+      text: bodyText || subject,
       html,
+      replyTo: sentFromEmail,
       attachments: nodemailerAttachments,
       ccOverride: ccList,
     })
@@ -254,6 +268,8 @@ export async function POST(request: NextRequest) {
       sent_from_email: sentFromEmail,
       smtp_host: smtpConfig.mail_host,
       is_custom_smtp: isCustom,
+      smtp_message_id: sendResult.messageId || null,
+      smtp_response: sendResult.response || null,
       to_name: toName || null,
       to_emails: toList,
       cc_emails: ccList,

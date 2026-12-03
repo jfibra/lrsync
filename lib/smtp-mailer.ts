@@ -135,6 +135,8 @@ export async function sendMailWithSmtp(
     to: string | string[]
     subject: string
     html: string
+    text?: string
+    replyTo?: string
     attachments?: any[]
     ccOverride?: string | string[]
   }
@@ -164,9 +166,11 @@ export async function sendMailWithSmtp(
 
   const info = await transporter.sendMail({
     from: `"${fromName}" <${fromAddress}>`,
+    replyTo: options.replyTo || fromAddress,
     to: options.to,
     ...(ccList.length > 0 ? { cc: ccList } : {}),
     subject: options.subject,
+    ...(options.text ? { text: options.text } : {}),
     html: options.html,
     attachments: options.attachments || [],
   })
@@ -175,5 +179,8 @@ export async function sendMailWithSmtp(
     messageId: info.messageId,
     from: `"${fromName}" <${fromAddress}>`,
     cc: ccList,
+    accepted: info.accepted || [],
+    rejected: info.rejected || [],
+    response: info.response || "",
   }
 }
