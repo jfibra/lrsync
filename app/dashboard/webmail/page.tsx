@@ -28,6 +28,9 @@ import {
   Save,
   ArrowLeft,
   CheckCircle2,
+  Tag,
+  Plus,
+  Check,
 } from "lucide-react"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase/client"
@@ -210,6 +213,31 @@ function textToHtml(text: string): string {
   return `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 14px; line-height: 1.6; color: #1e293b;">${escapeHtml(text).replace(/\n/g, "<br/>")}</div>`
 }
 
+interface WebmailLabel {
+  id: string
+  name: string
+  color: string
+}
+
+interface WebmailLabelAssignment {
+  id: string
+  folder: string
+  uid: number
+  label_id: string
+}
+
+const LABEL_COLOR_MAP: Record<string, { dot: string; pill: string }> = {
+  blue: { dot: "bg-blue-500", pill: "bg-blue-100 text-blue-800 border-blue-200" },
+  emerald: { dot: "bg-emerald-500", pill: "bg-emerald-100 text-emerald-800 border-emerald-200" },
+  amber: { dot: "bg-amber-500", pill: "bg-amber-100 text-amber-800 border-amber-200" },
+  rose: { dot: "bg-rose-500", pill: "bg-rose-100 text-rose-800 border-rose-200" },
+  purple: { dot: "bg-purple-500", pill: "bg-purple-100 text-purple-800 border-purple-200" },
+  teal: { dot: "bg-teal-500", pill: "bg-teal-100 text-teal-800 border-teal-200" },
+  slate: { dot: "bg-slate-500", pill: "bg-slate-100 text-slate-700 border-slate-200" },
+}
+
+const LABEL_COLOR_KEYS = Object.keys(LABEL_COLOR_MAP)
+
 export default function HostingerWebmailPage() {
   const { user, profile, loading: authLoading } = useAuth()
 
@@ -232,6 +260,15 @@ export default function HostingerWebmailPage() {
   const [searchInput, setSearchInput] = useState("")
   const [activeQuery, setActiveQuery] = useState("")
   const [unreadOnly, setUnreadOnly] = useState(false)
+
+  // Labels (Gmail-style per-user email tags)
+  const [labels, setLabels] = useState<WebmailLabel[]>([])
+  const [labelAssignments, setLabelAssignments] = useState<WebmailLabelAssignment[]>([])
+  const [activeLabelId, setActiveLabelId] = useState<string | null>(null)
+  const [creatingLabel, setCreatingLabel] = useState(false)
+  const [newLabelName, setNewLabelName] = useState("")
+  const [newLabelColor, setNewLabelColor] = useState("blue")
+  const [labelPickerOpen, setLabelPickerOpen] = useState(false)
 
   // Selected email reading pane
   const [selectedUid, setSelectedUid] = useState<number | null>(null)
@@ -268,6 +305,129 @@ export default function HostingerWebmailPage() {
     }
     return headers
   }, [])
+
+  const loadLabels = useCallback(async () => {
+    try {
+      const headers = await getAuthHeaders()
+      const res = await fetch("/api/webmail/labels", { headers })
+      if (!res.ok) return
+      const data = await res.json().catch(() => ({}))
+      if (Array.isArray(data.labels)) setLabels(data.labels)
+      if (Array.isArray(data.assignments)) setLabelAssignments(data.assignments)
+    } catch {
+      // ignore
+    }
+  }, [getAuthHeaders])
+
+  const handleCreateLabel = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const name = newLabelName.trim()
+    if (!name) return
+    try {
+      const headers = { ...(await getAuthHeaders()), "Content-Type": "application/json" }
+      const res = await fetch("/api/webmail/labels", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "create_label", name, color: newLabelColor }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        toast.error(data.error || "Failed to create label")
+        return
+      }
+      if (data.label) {
+        setLabels((prev) => [...prev, data.label])
+        setNewLabelName("")
+        setCreatingLabel(false)
+        toast.success(`Label "${data.label.name}" created`)
+      }
+    } catch {
+      toast.error("Failed to create label")
+    }
+  }
+
+  const handleDeleteLabel = async (label: WebmailLabel) => {
+    if (!window.confirm(`Delete label "${label.name}"?`)) return
+    try {
+      const headers = await getAuthHeaders()
+      const res = await fetch(`/api/webmail/labels?id=${encodeURIComponent(label.id)}`, {
+        method: "DELETE",
+        headers,
+      })
+      if (!res.ok) {
+        toast.error("Failed to delete label")
+        return
+      }
+      setLabels((prev) => prev.filter((l) => l.id !== label.id))
+      setLabelAssignments((prev) => prev.filter((a) => a.label_id !== label.id))
+      if (activeLabelId === label.id) setActiveLabelId(null)
+      toast.success(`Deleted label "${label.name}"`)
+    } catch {
+      toast.error("Failed to delete label")
+    }
+  }
+
+  const handleToggleMessageLabel = async (folder: string, uid: number, labelId: string) => {
+    try {
+      const headers = { ...(await getAuthHeaders()), "Content-Type": "application/json" }
+      const res = await fetch("/api/webmail/labels", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "toggle_message_label", folder, uid, labelId }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        toast.error(data.error || "Failed to update label")
+        return
+      }
+      if (data.added && data.assignment) {
+        setLabelAssignments((prev) => [...prev, data.assignment])
+      } else {
+        setLabelAssignments((prev) =>
+          prev.filter((a) => !(a.folder === folder && Number(a.uid) === Number(uid) && a.label_id === labelId))
+        )
+      }
+    } catch {
+      toast.error("Failed to update label")
+    }
+  }
+
+  const getMessageLabels = useCallback(
+    (folder: string, uid: number): WebmailLabel[] => {
+      const labelIds = new Set(
+        labelAssignments
+          .filter((a) => a.folder === folder && Number(a.uid) === Number(uid))
+          .map((a) => a.label_id)
+      )
+      return labels.filter((l) => labelIds.has(l.id))
+    },
+    [labelAssignments, labels]
+  )
+
+  const displayedMessages = useMemo(() => {
+    if (!activeLabelId) return messages
+    const matchingUids = new Set(
+      labelAssignments
+        .filter((a) => a.folder === activeFolder && a.label_id === activeLabelId)
+        .map((a) => Number(a.uid))
+    )
+    return messages.filter((m) => matchingUids.has(Number(m.uid)))
+  }, [messages, activeLabelId, labelAssignments, activeFolder])
+
+  const activeLabelObj = useMemo(
+    () => labels.find((l) => l.id === activeLabelId) || null,
+    [labels, activeLabelId]
+  )
+
+  useEffect(() => {
+    if (hasAccess) {
+      loadLabels()
+    }
+  }, [hasAccess, loadLabels])
+
+  useEffect(() => {
+    setLabelPickerOpen(false)
+  }, [selectedUid, activeFolder])
 
   // 1. Verify access to Hostinger Webmail
   useEffect(() => {
@@ -912,6 +1072,113 @@ export default function HostingerWebmailPage() {
               )
             })
           )}
+
+          {/* Labels Section */}
+          <div className="pt-4 mt-3 border-t border-slate-200">
+            <div className="flex items-center justify-between px-2.5 pb-1.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Labels
+              </span>
+              <button
+                type="button"
+                onClick={() => setCreatingLabel((v) => !v)}
+                className="p-0.5 rounded text-slate-400 hover:text-[#001f3f] hover:bg-slate-200/70"
+                title="Create new label"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {creatingLabel && (
+              <form
+                onSubmit={handleCreateLabel}
+                className="mb-2 p-2 rounded-lg bg-white border border-slate-200 shadow-sm space-y-2"
+              >
+                <input
+                  value={newLabelName}
+                  onChange={(e) => setNewLabelName(e.target.value)}
+                  placeholder="Label name..."
+                  autoFocus
+                  className="w-full h-7 px-2 text-xs border border-slate-300 rounded outline-none focus:border-[#3c8dbc]"
+                />
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1">
+                    {LABEL_COLOR_KEYS.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setNewLabelColor(c)}
+                        className={cn(
+                          "w-4 h-4 rounded-full transition-transform",
+                          LABEL_COLOR_MAP[c].dot,
+                          newLabelColor === c ? "ring-2 ring-offset-1 ring-[#001f3f] scale-110" : "opacity-70 hover:opacity-100"
+                        )}
+                      />
+                    ))}
+                  </div>
+                  <button
+                    type="submit"
+                    className="px-2 py-0.5 rounded bg-[#001f3f] text-white text-[11px] font-medium hover:bg-[#003366]"
+                  >
+                    Add
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div className="space-y-0.5">
+              {labels.map((lbl) => {
+                const style = LABEL_COLOR_MAP[lbl.color] || LABEL_COLOR_MAP.blue
+                const countInFolder = labelAssignments.filter(
+                  (a) => a.folder === activeFolder && a.label_id === lbl.id
+                ).length
+                const isSelected = activeLabelId === lbl.id
+                return (
+                  <div
+                    key={lbl.id}
+                    className={cn(
+                      "group flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer transition-colors",
+                      isSelected
+                        ? "bg-[#001f3f] text-white font-semibold"
+                        : "text-slate-700 hover:bg-slate-200/70"
+                    )}
+                    onClick={() => setActiveLabelId(isSelected ? null : lbl.id)}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span className={cn("w-2.5 h-2.5 rounded-full shrink-0", style.dot)} />
+                      <span className="truncate">{lbl.name}</span>
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {countInFolder > 0 && (
+                        <span
+                          className={cn(
+                            "text-[10px] font-semibold px-1.5 py-0.2 rounded-full",
+                            isSelected ? "bg-white/20 text-white" : "bg-slate-200 text-slate-600"
+                          )}
+                        >
+                          {countInFolder}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleDeleteLabel(lbl)
+                        }}
+                        className={cn(
+                          "opacity-0 group-hover:opacity-100 p-0.5 rounded transition-opacity",
+                          isSelected ? "hover:bg-white/20 text-white" : "hover:bg-red-100 text-slate-400 hover:text-red-600"
+                        )}
+                        title={`Delete "${lbl.name}"`}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
         </aside>
 
         {/* Pane 2: Message List */}
@@ -928,11 +1195,12 @@ export default function HostingerWebmailPage() {
                 type="button"
                 onClick={() => {
                   setUnreadOnly(false)
+                  setActiveLabelId(null)
                   setPage(1)
                 }}
                 className={cn(
                   "px-2.5 py-1 rounded-md text-xs font-medium transition-colors",
-                  !unreadOnly
+                  !unreadOnly && !activeLabelId
                     ? "bg-[#001f3f] text-white"
                     : "text-slate-600 hover:bg-slate-200/70"
                 )}
@@ -983,6 +1251,29 @@ export default function HostingerWebmailPage() {
             </div>
           </div>
 
+          {/* Active Label Filter Banner */}
+          {activeLabelObj && (
+            <div className="px-3 py-1.5 bg-blue-50 border-b border-blue-100 flex items-center justify-between text-xs">
+              <span className="flex items-center gap-1.5 font-medium text-[#001f3f]">
+                <span
+                  className={cn(
+                    "w-2 h-2 rounded-full",
+                    (LABEL_COLOR_MAP[activeLabelObj.color] || LABEL_COLOR_MAP.blue).dot
+                  )}
+                />
+                Label: <strong>{activeLabelObj.name}</strong> ({displayedMessages.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveLabelId(null)}
+                className="text-slate-500 hover:text-red-600 flex items-center gap-0.5 text-[11px]"
+              >
+                <X className="h-3 w-3" />
+                Clear
+              </button>
+            </div>
+          )}
+
           {/* Scrollable Messages */}
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
             {loadingMessages ? (
@@ -990,19 +1281,24 @@ export default function HostingerWebmailPage() {
                 <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2 text-[#3c8dbc]" />
                 Loading messages...
               </div>
-            ) : messages.length === 0 ? (
+            ) : displayedMessages.length === 0 ? (
               <div className="p-10 text-center text-sm text-slate-400 space-y-2">
                 <MailOpen className="h-8 w-8 mx-auto text-slate-300" />
-                <p>No emails in {activeFolderMeta?.label || activeFolder}</p>
+                <p>
+                  {activeLabelObj
+                    ? `No emails labeled "${activeLabelObj.name}" on this page`
+                    : `No emails in ${activeFolderMeta?.label || activeFolder}`}
+                </p>
               </div>
             ) : (
-              messages.map((msg) => {
+              displayedMessages.map((msg) => {
                 const isSelected = msg.uid === selectedUid
                 const isSentOrDraft =
                   activeFolderMeta?.role === "sent" || activeFolderMeta?.role === "drafts"
                 const displayParty = isSentOrDraft
                   ? `To: ${formatShortSender(msg.to)}`
                   : formatShortSender(msg.from)
+                const msgLabels = getMessageLabels(activeFolder, msg.uid)
 
                 return (
                   <div
@@ -1070,6 +1366,24 @@ export default function HostingerWebmailPage() {
                           <Paperclip className="h-3.5 w-3.5 text-slate-400 shrink-0" />
                         )}
                       </div>
+                      {msgLabels.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {msgLabels.map((lbl) => {
+                            const st = LABEL_COLOR_MAP[lbl.color] || LABEL_COLOR_MAP.blue
+                            return (
+                              <span
+                                key={lbl.id}
+                                className={cn(
+                                  "inline-flex items-center px-1.5 py-0 rounded text-[10px] font-semibold border",
+                                  st.pill
+                                )}
+                              >
+                                {lbl.name}
+                              </span>
+                            )
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )
@@ -1167,7 +1481,56 @@ export default function HostingerWebmailPage() {
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 relative">
+                  {/* Label Picker Dropdown */}
+                  <div className="relative">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setLabelPickerOpen((v) => !v)}
+                      className="h-8 text-xs text-slate-700"
+                      title="Apply labels to this email"
+                    >
+                      <Tag className="h-3.5 w-3.5 mr-1 text-[#3c8dbc]" />
+                      Labels
+                    </Button>
+                    {labelPickerOpen && (
+                      <div className="absolute right-0 mt-1 w-48 bg-white border border-slate-200 rounded-lg shadow-lg z-30 py-1.5">
+                        <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          Apply Labels
+                        </div>
+                        {labels.length === 0 ? (
+                          <div className="px-3 py-2 text-xs text-slate-400">
+                            No labels yet. Add one in the sidebar.
+                          </div>
+                        ) : (
+                          labels.map((lbl) => {
+                            const applied = getMessageLabels(activeFolder, selectedMessage.uid).some(
+                              (m) => m.id === lbl.id
+                            )
+                            const st = LABEL_COLOR_MAP[lbl.color] || LABEL_COLOR_MAP.blue
+                            return (
+                              <button
+                                key={lbl.id}
+                                type="button"
+                                onClick={() =>
+                                  handleToggleMessageLabel(activeFolder, selectedMessage.uid, lbl.id)
+                                }
+                                className="w-full px-3 py-1.5 text-left text-xs hover:bg-slate-50 flex items-center justify-between gap-2"
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <span className={cn("w-2.5 h-2.5 rounded-full shrink-0", st.dot)} />
+                                  <span className="truncate text-slate-700 font-medium">{lbl.name}</span>
+                                </span>
+                                {applied && <Check className="h-3.5 w-3.5 text-[#001f3f] shrink-0" />}
+                              </button>
+                            )
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <Button
                     type="button"
                     size="sm"
@@ -1230,6 +1593,34 @@ export default function HostingerWebmailPage() {
                 <h2 className="text-lg font-bold text-[#001f3f] break-words">
                   {selectedMessage.subject}
                 </h2>
+                {getMessageLabels(activeFolder, selectedMessage.uid).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {getMessageLabels(activeFolder, selectedMessage.uid).map((lbl) => {
+                      const st = LABEL_COLOR_MAP[lbl.color] || LABEL_COLOR_MAP.blue
+                      return (
+                        <span
+                          key={lbl.id}
+                          className={cn(
+                            "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border",
+                            st.pill
+                          )}
+                        >
+                          {lbl.name}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleToggleMessageLabel(activeFolder, selectedMessage.uid, lbl.id)
+                            }
+                            className="hover:text-red-600"
+                            title={`Remove "${lbl.name}"`}
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      )
+                    })}
+                  </div>
+                )}
                 <div className="text-xs text-slate-600 space-y-1">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <div>
