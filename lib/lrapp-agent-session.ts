@@ -124,6 +124,12 @@ export function clearAgentSessionCookie(res: NextResponse): void {
   })
 }
 
+export function isRentalOrBrokerageDeveloper(developer?: string | null): boolean {
+  const d = String(developer || "").trim().toLowerCase()
+  if (!d) return false
+  return d === "rental" || /\brental\b/.test(d) || d.includes("brokerage")
+}
+
 export function normalizeLrSalesPayload(rawSales: any): {
   records: ExternalLrSale[]
   pagination: LrSalesPagination
@@ -138,7 +144,11 @@ export function normalizeLrSalesPayload(rawSales: any): {
         : []
 
   const records: ExternalLrSale[] = list
-    .filter((r: any) => r && (r.id || r.lrsalesid || r.client_name || r.client))
+    .filter((r: any) => {
+      if (!r || !(r.id || r.lrsalesid || r.client_name || r.client)) return false
+      const dev = String(r.developer || r.developer_name || "").trim()
+      return !isRentalOrBrokerageDeveloper(dev)
+    })
     .map((r: any) => ({
       lrsalesid: String(r.id ?? r.lrsalesid ?? ""),
       client: String(r.client_name || r.client || r.clientfamilyname || "Unknown Client")

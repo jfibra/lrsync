@@ -202,6 +202,7 @@ export function CollectorReviewEditModal({
   const [depositRemarks, setDepositRemarks] = useState("")
 
   const [accountingRemarks, setAccountingRemarks] = useState("")
+  const [savingRemarks, setSavingRemarks] = useState(false)
 
   // Developer searchable picker state
   const [devSearch, setDevSearch] = useState("")
@@ -682,7 +683,26 @@ export function CollectorReviewEditModal({
         parsedCheque !== null &&
         Math.abs(parsedCheque - parsedComm) > 0.01
 
+      const hasDepositEvidence =
+        chequeStatus === "deposited" ||
+        (Array.isArray(tx.deposit_slip_urls) && tx.deposit_slip_urls.length > 0) ||
+        Boolean(depositBank.trim()) ||
+        Boolean(depositRefNo.trim()) ||
+        parsedDeposit !== null
+
+      const nextWorkflowStatus: CollectorWorkflowStatus =
+        (tx.workflow_status === "invoice_issued" || tx.workflow_status === "cheque_collected") &&
+        hasDepositEvidence
+          ? "deposited"
+          : tx.workflow_status
+
+      const nextChequeStatus: ChequeStatus =
+        nextWorkflowStatus === "deposited" && chequeStatus === "pending"
+          ? "deposited"
+          : chequeStatus
+
       const updatePayload: Record<string, any> = {
+        workflow_status: nextWorkflowStatus,
         developer_tin_id: developerTinId,
         developer_name: developerName.trim() || null,
         developer_tin: developerTin.trim() || null,
@@ -699,7 +719,7 @@ export function CollectorReviewEditModal({
         cheque_date: chequeDate || null,
         cheque_amount: parsedCheque,
         cheque_date_collected: chequeDateCollected || null,
-        cheque_status: chequeStatus,
+        cheque_status: nextChequeStatus,
         received_from_name: receivedFromName.trim() || null,
         cheque_remarks: chequeRemarks.trim() || null,
         amount_discrepancy: discrepancy,
@@ -750,6 +770,49 @@ export function CollectorReviewEditModal({
       toast.error(err?.message || "Failed to save changes")
     } finally {
       setSavingEdits(false)
+    }
+  }
+
+  const handleSaveRemarks = async () => {
+    if (!user || !tx?.id) return
+    setSavingRemarks(true)
+    try {
+      const nextRemarks = accountingRemarks.trim() || null
+      const { data: updated, error } = await supabase
+        .from("collector_transactions")
+        .update({
+          accounting_remarks: nextRemarks,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", tx.id)
+        .select("*")
+        .single()
+
+      if (error) throw error
+      const nextTx = updated as CollectorTransaction
+      setTx(nextTx)
+      onUpdated(nextTx)
+
+      await logNotification(supabase, {
+        action: "collector_transaction_remarks_updated",
+        description: `Accounting updated verification remarks for ${nextTx.developer_name || "Draft"} (Cheque #${nextTx.cheque_number || "N/A"})`,
+        user_email: profile?.email || user.email || "",
+        user_name: profile?.full_name || profile?.email || "Accounting",
+        user_uuid: user.id,
+        meta: JSON.stringify({
+          collection_id: tx.id,
+          workflow_status: nextTx.workflow_status,
+          accounting_remarks: nextRemarks,
+        }),
+        user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
+      })
+
+      toast.success("Accounting verification remarks saved!")
+    } catch (err: any) {
+      console.error("Save remarks error:", err)
+      toast.error(err?.message || "Failed to save remarks")
+    } finally {
+      setSavingRemarks(false)
     }
   }
 
@@ -1616,19 +1679,35 @@ export function CollectorReviewEditModal({
                   <Label className="text-xs font-bold text-[#001f3f]">
                     Accounting Verification Remarks
                   </Label>
-                  {tx.verified_at && (
-                    <span className="text-[11px] text-emerald-700 inline-flex items-center gap-1">
-                      <Clock className="h-3 w-3" />
-                      Verified by {tx.verified_by_name} on {formatDateTime(tx.verified_at)}
-                    </span>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {tx.verified_at && (
+                      <span className="text-[11px] text-emerald-700 inline-flex items-center gap-1">
+                        <Clock className="h-3 w-3" />
+                        Verified by {tx.verified_by_name} on {formatDateTime(tx.verified_at)}
+                      </span>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handleSaveRemarks}
+                      disabled={savingRemarks || actionLoading || (accountingRemarks.trim() || "") === (tx.accounting_remarks || "")}
+                      className="h-7 px-2.5 text-xs border-[#001f3f] text-[#001f3f] bg-white hover:bg-[#001f3f] hover:text-white"
+                    >
+                      {savingRemarks ? (
+                        <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                      ) : (
+                        <Save className="h-3.5 w-3.5 mr-1" />
+                      )}
+                      Save Remarks
+                    </Button>
+                  </div>
                 </div>
                 <Textarea
                   rows={2}
                   value={accountingRemarks}
                   onChange={(e) => setAccountingRemarks(e.target.value)}
-                  placeholder="Clearing notes, or mandatory reason if returning to collector..."
-                  disabled={tx.workflow_status === "converted_to_sale"}
+                  placeholder="Clearing notes, follow-up notes, or mandatory reason if returning to collector..."
                   className="bg-white text-xs"
                 />
               </div>
@@ -1663,7 +1742,11 @@ export function CollectorReviewEditModal({
                 Close
               </Button>
 
-              {tx.workflow_status === "deposited" && (
+              {(tx.workflow_status === "deposited" ||
+                ((tx.workflow_status === "cheque_collected" || tx.workflow_status === "invoice_issued") &&
+                  (tx.cheque_status === "deposited" ||
+                    (Array.isArray(tx.deposit_slip_urls) && tx.deposit_slip_urls.length > 0) ||
+                    Boolean(tx.deposit_bank)))) && (
                 <>
                   <Button
                     type="button"

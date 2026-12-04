@@ -40,6 +40,8 @@ export interface CommissionAttachmentItem {
   uploadedAt?: string
   uploadedBy?: string
   uploadedByRole?: string
+  recipientRole?: "agent" | "um" | "tl"
+  recipientName?: string
   type?: string
 }
 
@@ -113,6 +115,8 @@ export function parseCommissionAttachments(raw: any): CommissionAttachmentItem[]
         uploadedAt: item.uploadedAt,
         uploadedBy: item.uploadedBy,
         uploadedByRole: item.uploadedByRole,
+        recipientRole: item.recipientRole,
+        recipientName: item.recipientName,
         type: item.type,
       }
     })
@@ -279,6 +283,7 @@ interface AgentAttachmentsModalProps {
     client?: string
     attachments?: any
   } | null
+  recipientRole?: "agent" | "um" | "tl"
   profile?: any
   canUpload?: boolean
   canDelete?: boolean
@@ -291,6 +296,7 @@ export function AgentAttachmentsModal({
   reportNumber,
   assignedArea = "Unknown",
   agent,
+  recipientRole = "agent",
   profile,
   canUpload = true,
   canDelete = true,
@@ -305,9 +311,26 @@ export function AgentAttachmentsModal({
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const existingAttachments = useMemo(
+  const roleLabel =
+    recipientRole === "um"
+      ? "Unit Manager"
+      : recipientRole === "tl"
+        ? "Team Leader"
+        : "Agent"
+
+  const allRowAttachments = useMemo(
     () => parseCommissionAttachments(agent?.attachments),
     [agent?.attachments]
+  )
+
+  const matchesActiveRole = (item: CommissionAttachmentItem) => {
+    const itemRole = item.recipientRole || "agent"
+    return itemRole === recipientRole
+  }
+
+  const existingAttachments = useMemo(
+    () => allRowAttachments.filter(matchesActiveRole),
+    [allRowAttachments, recipientRole]
   )
 
   const filteredAttachments = useMemo(() => {
@@ -434,6 +457,8 @@ export function AgentAttachmentsModal({
             uploadedAt: new Date().toISOString(),
             uploadedBy: profile?.full_name || profile?.email || "User",
             uploadedByRole: profile?.role || undefined,
+            recipientRole,
+            recipientName: agent.agent_name,
           })
         } catch (err) {
           console.error(`Failed to upload ${file.name}:`, err)
@@ -442,7 +467,7 @@ export function AgentAttachmentsModal({
       }
 
       if (successfulUploads.length > 0) {
-        const updatedList = [...existingAttachments, ...successfulUploads]
+        const updatedList = [...allRowAttachments, ...successfulUploads]
         const { error: dbError } = await supabase
           .from("commission_agent_breakdown")
           .update({
@@ -499,8 +524,8 @@ export function AgentAttachmentsModal({
 
   const handleDelete = async (fileToDelete: CommissionAttachmentItem) => {
     if (!window.confirm(`Delete attachment "${fileToDelete.name}"?`)) return
-    const originalIdx = existingAttachments.findIndex(
-      (f) => f.url === fileToDelete.url && f.name === fileToDelete.name
+    const originalIdx = allRowAttachments.findIndex(
+      (f) => f.url === fileToDelete.url && f.name === fileToDelete.name && matchesActiveRole(f)
     )
     if (originalIdx === -1) return
 
@@ -515,7 +540,7 @@ export function AgentAttachmentsModal({
         }).catch(() => {})
       }
 
-      const updatedList = existingAttachments.filter((_, i) => i !== originalIdx)
+      const updatedList = allRowAttachments.filter((_, i) => i !== originalIdx)
       const { error: dbError } = await supabase
         .from("commission_agent_breakdown")
         .update({
@@ -568,7 +593,7 @@ export function AgentAttachmentsModal({
           <div>
             <h2 className="text-lg font-bold text-[#001f3f] flex items-center gap-2">
               <Paperclip className="h-5 w-5 text-[#3c8dbc]" />
-              Agent Attachments
+              {roleLabel} Attachments
             </h2>
             <p className="text-xs text-gray-500 mt-0.5">
               Report #{reportNumber} • Select a category below, then pick, drag-drop, or paste (Ctrl+V) files
@@ -1300,8 +1325,20 @@ export function OverallCommissionAttachmentsModal({
                             </Badge>
                           )}
                           {row.source === "agent" && (
-                            <Badge className="bg-indigo-100 text-indigo-800 border border-indigo-200 hover:bg-indigo-100 text-[10px] px-1.5 py-0">
-                              Agent: {row.agent_name || "Unknown"}
+                            <Badge
+                              className={`text-[10px] px-1.5 py-0 border ${
+                                row.recipientRole === "tl"
+                                  ? "bg-teal-100 text-teal-800 border-teal-200 hover:bg-teal-100"
+                                  : row.recipientRole === "um"
+                                    ? "bg-violet-100 text-violet-800 border-violet-200 hover:bg-violet-100"
+                                    : "bg-indigo-100 text-indigo-800 border-indigo-200 hover:bg-indigo-100"
+                              }`}
+                            >
+                              {row.recipientRole === "tl"
+                                ? `TL: ${row.recipientName || row.agent_name || "Unknown"}`
+                                : row.recipientRole === "um"
+                                  ? `UM: ${row.recipientName || row.agent_name || "Unknown"}`
+                                  : `Agent: ${row.agent_name || "Unknown"}`}
                             </Badge>
                           )}
                           <span

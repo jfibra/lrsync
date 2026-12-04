@@ -1,5 +1,8 @@
 import { createClient } from "@supabase/supabase-js"
-import type { LrAgentSession } from "@/lib/lrapp-agent-session"
+import {
+  isRentalOrBrokerageDeveloper,
+  type LrAgentSession,
+} from "@/lib/lrapp-agent-session"
 
 export interface CommissionStageStep {
   key: "payment" | "report" | "voucher" | "release"
@@ -691,6 +694,7 @@ export async function getAgentSalesOverview(
   const usedKeys = new Set<string>()
 
   for (const ext of externalSales) {
+    if (isRentalOrBrokerageDeveloper(ext.developer)) continue
     const cdKey = `${normalizeText(ext.client)}||${normalizeText(ext.developer)}`
     const matched =
       (ext.lrsalesid ? byLrId.get(String(ext.lrsalesid)) : undefined) ||
@@ -755,6 +759,7 @@ export async function getAgentSalesOverview(
   if (includeUnmatchedLrsync) {
     for (const st of enriched) {
       if (usedKeys.has(st.breakdownUuid)) continue
+      if (isRentalOrBrokerageDeveloper(st.developer)) continue
       items.push({
         key: `bd-${st.breakdownUuid}`,
         breakdownUuid: st.breakdownUuid,

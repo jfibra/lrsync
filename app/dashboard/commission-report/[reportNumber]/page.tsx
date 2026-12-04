@@ -116,7 +116,14 @@ export default function CommissionReportViewer() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [attachmentsModalOpen, setAttachmentsModalOpen] = useState(false);
-  const [selectedAgentForAttachments, setSelectedAgentForAttachments] = useState<AgentBreakdown | null>(null);
+  const [selectedAgentForAttachments, setSelectedAgentForAttachments] = useState<{
+    uuid: string
+    agent_name: string
+    developer?: string
+    client?: string
+    attachments?: any
+    recipientRole: "agent" | "um" | "tl"
+  } | null>(null);
   const [agentAttachmentsModalOpen, setAgentAttachmentsModalOpen] = useState(false);
 
   const [selectedAgent, setSelectedAgent] = useState<any>(null);
@@ -156,8 +163,19 @@ export default function CommissionReportViewer() {
     return accCount + secCount + allAgentAttachments.length
   }, [report?.accounting_pot, report?.secretary_pot, allAgentAttachments])
 
-  const handleOpenAgentAttachments = (agent: AgentBreakdown) => {
-    setSelectedAgentForAttachments(agent)
+  const handleOpenAgentAttachments = (
+    agent: AgentBreakdown,
+    recipientRole: "agent" | "um" | "tl" = "agent",
+    displayName?: string
+  ) => {
+    setSelectedAgentForAttachments({
+      uuid: agent.uuid,
+      agent_name: displayName || agent.agent_name,
+      developer: agent.developer,
+      client: agent.client,
+      attachments: agent.attachments,
+      recipientRole,
+    })
     setAgentAttachmentsModalOpen(true)
   }
 
@@ -795,8 +813,83 @@ export default function CommissionReportViewer() {
   }
 
   const totalCommission = agentBreakdown.reduce((sum, agent) => sum + (Number(agent.comm) || 0), 0)
-  const totalNetCommission = agentBreakdown.reduce((sum, agent) => sum + (Number(agent.agent_net_comm) || 0), 0)
+  const totalNetCommission = agentBreakdown.reduce(
+    (sum, agent) =>
+      sum +
+      (Number(agent.agent_net_comm) || 0) +
+      (Number(agent.um_net_comm) || 0) +
+      (Number(agent.tl_net_comm) || 0),
+    0
+  )
   const totalSalesAmount = salesData.reduce((sum, sale) => sum + (Number(sale.total_actual_amount) || 0), 0)
+
+  const expandedBreakdownRows = useMemo(() => {
+    const rows: Array<{
+      rowKey: string
+      role: "agent" | "um" | "tl"
+      agent: AgentBreakdown
+      displayName: string
+      parentAgentName?: string
+      commAmount: number
+      rate: number
+      netComm: number
+      hasShareSiblings: boolean
+    }> = []
+
+    for (const agent of sortedAgentBreakdown) {
+      const hasUm = Boolean(
+        (agent.um_name && agent.um_name.trim() !== "") ||
+          Number(agent.um_net_comm) > 0 ||
+          Number(agent.um_amount) > 0
+      )
+      const hasTl = Boolean(
+        (agent.tl_name && agent.tl_name.trim() !== "") ||
+          Number(agent.tl_net_comm) > 0 ||
+          Number(agent.tl_amount) > 0
+      )
+
+      rows.push({
+        rowKey: `${agent.uuid}-agent`,
+        role: "agent",
+        agent,
+        displayName: agent.agent_name,
+        commAmount: Number(agent.comm) || 0,
+        rate: Number(agent.agents_rate) || 0,
+        netComm: Number(agent.agent_net_comm) || 0,
+        hasShareSiblings: hasUm || hasTl,
+      })
+
+      if (hasUm) {
+        rows.push({
+          rowKey: `${agent.uuid}-um`,
+          role: "um",
+          agent,
+          displayName: agent.um_name?.trim() || "Unit Manager",
+          parentAgentName: agent.agent_name,
+          commAmount: Number(agent.um_amount) || Number(agent.comm) || 0,
+          rate: Number(agent.um_rate) || 0,
+          netComm: Number(agent.um_net_comm) || 0,
+          hasShareSiblings: true,
+        })
+      }
+
+      if (hasTl) {
+        rows.push({
+          rowKey: `${agent.uuid}-tl`,
+          role: "tl",
+          agent,
+          displayName: agent.tl_name?.trim() || "Team Leader",
+          parentAgentName: agent.agent_name,
+          commAmount: Number(agent.tl_amount) || Number(agent.comm) || 0,
+          rate: Number(agent.tl_rate) || 0,
+          netComm: Number(agent.tl_net_comm) || 0,
+          hasShareSiblings: true,
+        })
+      }
+    }
+
+    return rows
+  }, [sortedAgentBreakdown])
 
   return (
     <div className="min-h-screen bg-white">
@@ -961,28 +1054,69 @@ export default function CommissionReportViewer() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {sortedAgentBreakdown.length === 0 ? (
+                  {expandedBreakdownRows.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={canManageAgents ? 11 : 10} className="text-center py-8 text-gray-400">
                         No agent breakdown data found
                       </TableCell>
                     </TableRow>
                   ) : (
-                    sortedAgentBreakdown.map((agent) => {
-                      const agentFiles = parseCommissionAttachments(agent.attachments)
+                    expandedBreakdownRows.map((row) => {
+                      const { agent, role, displayName, parentAgentName, commAmount, rate, netComm, hasShareSiblings } = row
+                      const roleFiles = parseCommissionAttachments(agent.attachments).filter(
+                        (f) => (f.recipientRole || "agent") === role
+                      )
                       return (
                       <TableRow
-                        key={agent.uuid}
-                        className={canManageAgents ? "border-gray-100 cursor-pointer hover:bg-blue-50" : "border-gray-100"}
+                        key={row.rowKey}
+                        className={
+                          role === "um"
+                            ? canManageAgents
+                              ? "border-gray-100 bg-violet-50/35 cursor-pointer hover:bg-violet-50/80"
+                              : "border-gray-100 bg-violet-50/35"
+                            : role === "tl"
+                              ? canManageAgents
+                                ? "border-gray-100 bg-teal-50/35 cursor-pointer hover:bg-teal-50/80"
+                                : "border-gray-100 bg-teal-50/35"
+                              : canManageAgents
+                                ? "border-gray-100 cursor-pointer hover:bg-blue-50"
+                                : "border-gray-100"
+                        }
                         onClick={() => canManageAgents && handleAgentRowClick(agent)}
                       >
-                        <TableCell className="font-medium text-gray-900">{agent.agent_name}</TableCell>
+                        <TableCell className="font-medium text-gray-900">
+                          <div className="space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span>{displayName}</span>
+                              {role === "um" && (
+                                <Badge className="bg-violet-100 text-violet-800 border border-violet-200 hover:bg-violet-100 text-[10px] px-1.5 py-0">
+                                  Unit Manager
+                                </Badge>
+                              )}
+                              {role === "tl" && (
+                                <Badge className="bg-teal-100 text-teal-800 border border-teal-200 hover:bg-teal-100 text-[10px] px-1.5 py-0">
+                                  Team Leader
+                                </Badge>
+                              )}
+                              {role === "agent" && hasShareSiblings && (
+                                <Badge className="bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-50 text-[10px] px-1.5 py-0">
+                                  Agent
+                                </Badge>
+                              )}
+                            </div>
+                            {parentAgentName && (
+                              <div className="text-[11px] text-gray-500 font-normal">
+                                ↳ Share from {parentAgentName}
+                              </div>
+                            )}
+                          </div>
+                        </TableCell>
                         <TableCell className="text-gray-700">{agent.developer || "N/A"}</TableCell>
                         <TableCell className="text-gray-700">{agent.client || "N/A"}</TableCell>
-                        <TableCell className="text-[#001f3f] font-medium">{formatCurrency(agent.comm)}</TableCell>
-                        <TableCell className="text-gray-700">{formatPercentage(agent.agents_rate)}</TableCell>
+                        <TableCell className="text-[#001f3f] font-medium">{formatCurrency(commAmount)}</TableCell>
+                        <TableCell className="text-gray-700">{formatPercentage(rate)}</TableCell>
                         <TableCell className="text-[#001f3f] font-medium">
-                          {formatCurrency(agent.agent_net_comm)}
+                          {formatCurrency(netComm)}
                         </TableCell>
                         <TableCell className="text-[#001f3f] font-medium">{agent.status}</TableCell>
                         <TableCell className="text-[#001f3f] font-medium">{agent.secretary_remarks}</TableCell>
@@ -993,18 +1127,22 @@ export default function CommissionReportViewer() {
                             size="sm"
                             variant="outline"
                             className={`h-7 px-2.5 text-xs ${
-                              agentFiles.length > 0
-                                ? "border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold"
+                              roleFiles.length > 0
+                                ? role === "tl"
+                                  ? "border-teal-300 bg-teal-50 text-teal-700 hover:bg-teal-100 font-semibold"
+                                  : role === "um"
+                                    ? "border-violet-300 bg-violet-50 text-violet-700 hover:bg-violet-100 font-semibold"
+                                    : "border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold"
                                 : "border-gray-300 bg-white text-gray-600 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300"
                             }`}
                             onClick={(e) => {
                               e.stopPropagation()
-                              handleOpenAgentAttachments(agent)
+                              handleOpenAgentAttachments(agent, role, displayName)
                             }}
                           >
                             <Paperclip className="h-3.5 w-3.5 mr-1" />
-                            {agentFiles.length > 0
-                              ? `${agentFiles.length} file${agentFiles.length > 1 ? "s" : ""}`
+                            {roleFiles.length > 0
+                              ? `${roleFiles.length} file${roleFiles.length > 1 ? "s" : ""}`
                               : canManageAgentAttachments
                                 ? "Attach"
                                 : "0 files"}
@@ -1138,6 +1276,7 @@ export default function CommissionReportViewer() {
         reportNumber={report.report_number}
         assignedArea={report.user_profiles?.assigned_area || "Unknown"}
         agent={selectedAgentForAttachments}
+        recipientRole={selectedAgentForAttachments?.recipientRole || "agent"}
         profile={profile}
         canUpload={canManageAgentAttachments}
         canDelete={canManageAgentAttachments}
