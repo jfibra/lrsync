@@ -31,11 +31,13 @@ export interface ExternalLrSale {
   developer: string
   project?: string | null
   reservation_date?: string | null
+  date_added?: string | null
   unit_num?: string | null
   tcp?: number | null
   commission?: number | null
   status?: string | null
   is_cancelled?: boolean
+  validation_code?: string | null
   validation_label?: string | null
   remarks?: string | null
   pot_url?: string | null
@@ -147,6 +149,7 @@ export function normalizeLrSalesPayload(rawSales: any): {
         .trim(),
       project: r.project || r.projectname || null,
       reservation_date: r.reservation_date || r.reservationdate || r.date_added || null,
+      date_added: r.date_added || r.dateadded || null,
       unit_num: r.unit_number || r.unitnum || null,
       tcp:
         r.total_contract_price != null
@@ -157,6 +160,7 @@ export function normalizeLrSalesPayload(rawSales: any): {
       commission: r.commission != null ? Number(r.commission) : null,
       status: r.status || null,
       is_cancelled: Boolean(r.is_cancelled),
+      validation_code: r.validation?.code || null,
       validation_label: r.validation?.label || null,
       remarks: r.remarks || null,
       pot_url: r.pot_url || null,

@@ -48,12 +48,14 @@ export interface AgentSaleListItem {
   project?: string | null
   unitNumber?: string | null
   reservationDate?: string | null
+  dateAdded?: string | null
   tcp?: number | null
   grossComm?: number | null
   netComm?: number | null
   reportNumber?: number | string | null
   lrStatus?: string | null
   isCancelled?: boolean
+  validationCode?: string | null
   validationLabel?: string | null
   quickStatus: string
   quickTone: "emerald" | "blue" | "amber" | "rose" | "slate"
@@ -439,10 +441,12 @@ export async function getAgentSalesOverview(
     project?: string | null
     unit_num?: string | null
     reservation_date?: string | null
+    date_added?: string | null
     tcp?: number | null
     commission?: number | null
     status?: string | null
     is_cancelled?: boolean
+    validation_code?: string | null
     validation_label?: string | null
   }> = [],
   includeUnmatchedLrsync = true
@@ -484,12 +488,14 @@ export async function getAgentSalesOverview(
         project: ext.project || null,
         unitNumber: ext.unit_num || null,
         reservationDate: ext.reservation_date || matched.reservationDate,
+        dateAdded: ext.date_added || null,
         tcp: ext.tcp ?? null,
         grossComm: matched.grossComm,
         netComm: matched.netComm,
         reportNumber: matched.reportNumber,
         lrStatus: ext.status || null,
         isCancelled: Boolean(ext.is_cancelled),
+        validationCode: ext.validation_code || null,
         validationLabel: ext.validation_label || null,
         quickStatus: matched.overallBadge,
         quickTone: matched.overallTone,
@@ -505,12 +511,14 @@ export async function getAgentSalesOverview(
         project: ext.project || null,
         unitNumber: ext.unit_num || null,
         reservationDate: ext.reservation_date || null,
+        dateAdded: ext.date_added || null,
         tcp: ext.tcp ?? null,
         grossComm: ext.commission ?? null,
         netComm: null,
         reportNumber: null,
         lrStatus: ext.status || null,
         isCancelled: Boolean(ext.is_cancelled),
+        validationCode: ext.validation_code || null,
         validationLabel: ext.validation_label || null,
         quickStatus: ext.is_cancelled
           ? "Cancelled (LR)"

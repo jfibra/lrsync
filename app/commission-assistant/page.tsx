@@ -344,6 +344,12 @@ export default function CommissionAssistantPage() {
     lrsalesid?: string | null
     clientName?: string | null
     developerName?: string | null
+    reservationDate?: string | null
+    dateAdded?: string | null
+    isCancelled?: boolean
+    validationCode?: string | null
+    validationLabel?: string | null
+    lrStatus?: string | null
   }) => {
     setActiveTicket(null)
     const userMsg: ChatMessage = {
@@ -365,6 +371,12 @@ export default function CommissionAssistantPage() {
           lrsalesid: payload.lrsalesid,
           clientName: payload.clientName,
           developerName: payload.developerName,
+          reservationDate: payload.reservationDate,
+          dateAdded: payload.dateAdded,
+          isCancelled: payload.isCancelled,
+          validationCode: payload.validationCode,
+          validationLabel: payload.validationLabel,
+          lrStatus: payload.lrStatus,
         }),
       })
       if (res.status === 401) {
@@ -850,6 +862,12 @@ export default function CommissionAssistantPage() {
                           lrsalesid: sale.lrsalesid,
                           clientName: sale.client,
                           developerName: sale.developer,
+                          reservationDate: sale.reservationDate,
+                          dateAdded: sale.dateAdded,
+                          isCancelled: sale.isCancelled,
+                          validationCode: sale.validationCode,
+                          validationLabel: sale.validationLabel,
+                          lrStatus: sale.lrStatus,
                         })
                       }
                       className="w-full text-left p-3 rounded-2xl bg-white hover:bg-[#eff6ff] border-2 border-[#0f294a]/20 hover:border-[#0f294a] hover:shadow-[3px_3px_0px_#0f294a] transition space-y-1.5"
