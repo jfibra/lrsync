@@ -565,6 +565,10 @@ export async function resolveCommissionFollowUp(
     return { found: false, matches: [] }
   }
 
+  const isSpecificSaleLookup = Boolean(
+    params.breakdownUuid || params.lrsalesid || params.clientName
+  )
+
   let matched: any[] = []
 
   // 1. Exact breakdownUuid match
@@ -577,20 +581,46 @@ export async function resolveCommissionFollowUp(
     matched = rows.filter((r) => String(r.lrsalesid || "") === String(params.lrsalesid))
   }
 
-  // 3. Client + developer match
-  if (matched.length === 0 && (params.clientName || params.developerName)) {
+  // 3. Strict client (+ developer) match when a specific sale was selected
+  if (matched.length === 0 && params.clientName) {
+    const clientWords = normalizeText(params.clientName)
+      .split(" ")
+      .filter((w) => w.length >= 2 && w !== "na" && w !== "n")
     const qClient = normalizeText(params.clientName)
     const qDev = normalizeText(params.developerName)
-    matched = rows.filter((r) => {
-      const rc = normalizeText(r.client)
-      const rd = normalizeText(r.developer)
-      const clientOk = !qClient || rc.includes(qClient) || qClient.includes(rc)
-      const devOk = !qDev || rd.includes(qDev) || qDev.includes(rd)
-      return clientOk && devOk
-    })
+
+    if (clientWords.length > 0) {
+      matched = rows.filter((r) => {
+        const rc = normalizeText(r.client)
+        if (!rc) return false
+        const exactOrAllWords =
+          rc === qClient || clientWords.every((w) => rc.includes(w))
+        if (!exactOrAllWords) return false
+
+        if (qDev) {
+          const rd = normalizeText(r.developer)
+          if (rd && !rd.includes(qDev) && !qDev.includes(rd)) {
+            const devWords = qDev.split(" ").filter((w) => w.length >= 3)
+            const devOverlap = devWords.some((w) => rd.includes(w))
+            if (!devOverlap) return false
+          }
+        }
+        return true
+      })
+    }
   }
 
-  // 4. Free-text query match (client, developer, report #, invoice #, or lrsalesid)
+  // If a specific sale was clicked and none of the strict checks matched,
+  // DO NOT fall back to loose keyword search (which would show unrelated sales).
+  if (isSpecificSaleLookup) {
+    if (matched.length === 0) {
+      return { found: false, matches: [] }
+    }
+    const enriched = await enrichBreakdownsToStatuses(matched.slice(0, 3))
+    return { found: enriched.length > 0, matches: enriched }
+  }
+
+  // 4. Free-text query match (requires ALL non-stopword tokens to match!)
   if (matched.length === 0 && params.query) {
     const stopWords = new Set([
       "hi", "hello", "hey", "please", "pls", "check", "status", "commission", "comm",
@@ -607,7 +637,7 @@ export async function resolveCommissionFollowUp(
         const hay = normalizeText(
           `${r.client || ""} ${r.developer || ""} ${r.commission_report_number || ""} ${r.invoice_number || ""} ${r.lrsalesid || ""}`
         )
-        return words.some((w) => hay.includes(w))
+        return words.every((w) => hay.includes(w))
       })
     }
   }

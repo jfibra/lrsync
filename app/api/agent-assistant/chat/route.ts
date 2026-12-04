@@ -69,8 +69,9 @@ export async function POST(request: NextRequest) {
     }
 
     // No status found in LRSync -> offer instant Support Ticket handoff to Accounting!
+    const saleTag = lrsalesid ? ` (Sale #${lrsalesid})` : ""
     const targetDesc = clientName
-      ? `client "${clientName}"${developerName ? ` (${developerName})` : ""}`
+      ? `client "${clientName}"${developerName ? ` — ${developerName}` : ""}${saleTag}`
       : `"${message}"`
 
     return NextResponse.json({
@@ -81,13 +82,14 @@ export async function POST(request: NextRequest) {
         clientName: clientName || "",
         developerName: developerName || "",
         subject: clientName
-          ? `Commission Follow-Up: ${clientName}${developerName ? ` (${developerName})` : ""}`
+          ? `Commission Follow-Up: ${clientName}${developerName ? ` (${developerName})` : ""}${saleTag}`
           : `Commission Follow-Up: ${message.slice(0, 80)}`,
         initialMessage:
-          message ||
-          `Hi Accounting, I would like to follow up on the commission status for ${targetDesc}.`,
+          clientName
+            ? `Hi Accounting, I would like to follow up on the commission status for ${targetDesc}.`
+            : message || `Hi Accounting, I would like to follow up on my commission status.`,
       },
-      reply: `Hmm, I checked all Commission Reports, Vouchers, and Releases under your account, and I couldn't find an accounting status yet for ${targetDesc}.\n\nThis usually means the developer remittance hasn't been logged yet or it's still pending encoding. Would you like me to notify Accounting and open a follow-up ticket thread so you can chat directly with them?`,
+      reply: `Hmm, I checked all Commission Reports, Vouchers, and Releases under your account, and I couldn't find an accounting status yet for ${targetDesc}.\n\nThis usually means the developer remittance hasn't been logged yet or it's still pending encoding. Click "Notify Accounting" below to open a follow-up ticket thread so you can chat directly with Accounting!`,
       matches: [],
     })
   } catch (err: any) {
