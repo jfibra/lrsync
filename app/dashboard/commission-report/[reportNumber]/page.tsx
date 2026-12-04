@@ -257,6 +257,74 @@ export default function CommissionReportViewer() {
     return sortData(agentBreakdown, agentSortField, agentSortDirection)
   }, [agentBreakdown, agentSortField, agentSortDirection])
 
+  const expandedBreakdownRows = useMemo(() => {
+    const rows: Array<{
+      rowKey: string
+      role: "agent" | "um" | "tl"
+      agent: AgentBreakdown
+      displayName: string
+      parentAgentName?: string
+      commAmount: number
+      rate: number
+      netComm: number
+      hasShareSiblings: boolean
+    }> = []
+
+    for (const agent of sortedAgentBreakdown) {
+      const hasUm = Boolean(
+        (agent.um_name && agent.um_name.trim() !== "") ||
+          Number(agent.um_net_comm) > 0 ||
+          Number(agent.um_amount) > 0
+      )
+      const hasTl = Boolean(
+        (agent.tl_name && agent.tl_name.trim() !== "") ||
+          Number(agent.tl_net_comm) > 0 ||
+          Number(agent.tl_amount) > 0
+      )
+
+      rows.push({
+        rowKey: `${agent.uuid}-agent`,
+        role: "agent",
+        agent,
+        displayName: agent.agent_name,
+        commAmount: Number(agent.comm) || 0,
+        rate: Number(agent.agents_rate) || 0,
+        netComm: Number(agent.agent_net_comm) || 0,
+        hasShareSiblings: hasUm || hasTl,
+      })
+
+      if (hasUm) {
+        rows.push({
+          rowKey: `${agent.uuid}-um`,
+          role: "um",
+          agent,
+          displayName: agent.um_name?.trim() || "Unit Manager",
+          parentAgentName: agent.agent_name,
+          commAmount: Number(agent.um_amount) || Number(agent.comm) || 0,
+          rate: Number(agent.um_rate) || 0,
+          netComm: Number(agent.um_net_comm) || 0,
+          hasShareSiblings: true,
+        })
+      }
+
+      if (hasTl) {
+        rows.push({
+          rowKey: `${agent.uuid}-tl`,
+          role: "tl",
+          agent,
+          displayName: agent.tl_name?.trim() || "Team Leader",
+          parentAgentName: agent.agent_name,
+          commAmount: Number(agent.tl_amount) || Number(agent.comm) || 0,
+          rate: Number(agent.tl_rate) || 0,
+          netComm: Number(agent.tl_net_comm) || 0,
+          hasShareSiblings: true,
+        })
+      }
+    }
+
+    return rows
+  }, [sortedAgentBreakdown])
+
   const sortedSalesData = useMemo(() => {
     return sortData(salesData, salesSortField, salesSortDirection)
   }, [salesData, salesSortField, salesSortDirection])
@@ -822,74 +890,6 @@ export default function CommissionReportViewer() {
     0
   )
   const totalSalesAmount = salesData.reduce((sum, sale) => sum + (Number(sale.total_actual_amount) || 0), 0)
-
-  const expandedBreakdownRows = useMemo(() => {
-    const rows: Array<{
-      rowKey: string
-      role: "agent" | "um" | "tl"
-      agent: AgentBreakdown
-      displayName: string
-      parentAgentName?: string
-      commAmount: number
-      rate: number
-      netComm: number
-      hasShareSiblings: boolean
-    }> = []
-
-    for (const agent of sortedAgentBreakdown) {
-      const hasUm = Boolean(
-        (agent.um_name && agent.um_name.trim() !== "") ||
-          Number(agent.um_net_comm) > 0 ||
-          Number(agent.um_amount) > 0
-      )
-      const hasTl = Boolean(
-        (agent.tl_name && agent.tl_name.trim() !== "") ||
-          Number(agent.tl_net_comm) > 0 ||
-          Number(agent.tl_amount) > 0
-      )
-
-      rows.push({
-        rowKey: `${agent.uuid}-agent`,
-        role: "agent",
-        agent,
-        displayName: agent.agent_name,
-        commAmount: Number(agent.comm) || 0,
-        rate: Number(agent.agents_rate) || 0,
-        netComm: Number(agent.agent_net_comm) || 0,
-        hasShareSiblings: hasUm || hasTl,
-      })
-
-      if (hasUm) {
-        rows.push({
-          rowKey: `${agent.uuid}-um`,
-          role: "um",
-          agent,
-          displayName: agent.um_name?.trim() || "Unit Manager",
-          parentAgentName: agent.agent_name,
-          commAmount: Number(agent.um_amount) || Number(agent.comm) || 0,
-          rate: Number(agent.um_rate) || 0,
-          netComm: Number(agent.um_net_comm) || 0,
-          hasShareSiblings: true,
-        })
-      }
-
-      if (hasTl) {
-        rows.push({
-          rowKey: `${agent.uuid}-tl`,
-          role: "tl",
-          agent,
-          displayName: agent.tl_name?.trim() || "Team Leader",
-          parentAgentName: agent.agent_name,
-          commAmount: Number(agent.tl_amount) || Number(agent.comm) || 0,
-          rate: Number(agent.tl_rate) || 0,
-          netComm: Number(agent.tl_net_comm) || 0,
-          hasShareSiblings: true,
-        })
-      }
-    }
-
-    return rows
-  }, [sortedAgentBreakdown])
 
   return (
     <div className="min-h-screen bg-white">
