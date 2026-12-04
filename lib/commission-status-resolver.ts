@@ -53,6 +53,7 @@ export interface AgentSaleListItem {
   grossComm?: number | null
   netComm?: number | null
   reportNumber?: number | string | null
+  voucherNumber?: string | null
   lrStatus?: string | null
   isCancelled?: boolean
   validationCode?: string | null
@@ -80,6 +81,26 @@ function normalizeText(v: any): string {
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
+}
+
+/**
+ * Build safe name variants for an LR agent whose full name often includes a middle name,
+ * e.g. "Darling April Paclipan Tamayo" -> ["Darling April Paclipan Tamayo", "Darling April Tamayo", "Darling Tamayo"]
+ */
+function buildAgentNamePatterns(fullName: string): string[] {
+  const clean = String(fullName || "").replace(/\s+/g, " ").trim()
+  if (!clean) return []
+  const words = clean.split(" ").filter(Boolean)
+  const variants = new Set<string>([clean])
+  if (words.length >= 3) {
+    // First + Last (drop middle name(s))
+    variants.add(`${words[0]} ${words[words.length - 1]}`)
+    // First two + Last (e.g. "Darling April Tamayo" from "Darling April Paclipan Tamayo")
+    if (words.length >= 4) {
+      variants.add(`${words[0]} ${words[1]} ${words[words.length - 1]}`)
+    }
+  }
+  return Array.from(variants)
 }
 
 function formatPhp(n: number): string {
@@ -136,7 +157,6 @@ function parseAttachmentsSafe(raw: any): any[] {
 
 /**
  * Strictly fetch ONLY commission_agent_breakdown rows belonging to the signed-in LR agent.
- * Matches by verified memberid first, plus exact normalized agent_name fallback.
  */
 async function fetchScopedBreakdownRows(session: LrAgentSession): Promise<any[]> {
   const sb = getAdminClient()
@@ -155,13 +175,13 @@ async function fetchScopedBreakdownRows(session: LrAgentSession): Promise<any[]>
     }
   }
 
-  // Exact full-name match fallback (for legacy records where memberid was null)
-  const cleanName = String(session.name || "").replace(/\s+/g, " ").trim()
-  if (cleanName.length >= 3) {
+  const patterns = buildAgentNamePatterns(session.name)
+  for (const pat of patterns) {
+    if (pat.length < 3) continue
     const { data } = await sb
       .from("commission_agent_breakdown")
       .select("*")
-      .ilike("agent_name", cleanName)
+      .ilike("agent_name", pat)
       .is("deleted_at", null)
       .order("created_at", { ascending: false })
       .limit(100)
@@ -176,18 +196,193 @@ async function fetchScopedBreakdownRows(session: LrAgentSession): Promise<any[]>
 }
 
 /**
- * Enrich a list of scoped breakdown rows across all 4 stages:
+ * Strictly fetch ONLY commission_vouchers rows belonging to the signed-in LR agent
+ * (covers direct vouchers created without a commission_report breakdown, like #17804!).
+ */
+async function fetchScopedDirectVouchers(session: LrAgentSession): Promise<any[]> {
+  const sb = getAdminClient()
+  const vouchersById = new Map<string, any>()
+
+  if (session.memberid) {
+    const { data } = await sb
+      .from("commission_vouchers")
+      .select("*")
+      .eq("member_id", session.memberid)
+      .eq("is_deleted", false)
+      .order("created_at", { ascending: false })
+      .limit(150)
+    if (Array.isArray(data)) {
+      for (const v of data) vouchersById.set(v.id, v)
+    }
+  }
+
+  const patterns = buildAgentNamePatterns(session.name)
+  for (const pat of patterns) {
+    if (pat.length < 3) continue
+    const { data } = await sb
+      .from("commission_vouchers")
+      .select("*")
+      .ilike("agent_name", pat)
+      .eq("is_deleted", false)
+      .order("created_at", { ascending: false })
+      .limit(100)
+    if (Array.isArray(data)) {
+      for (const v of data) {
+        if (!vouchersById.has(v.id)) vouchersById.set(v.id, v)
+      }
+    }
+  }
+
+  return Array.from(vouchersById.values())
+}
+
+function buildStatusFromDirectVoucher(
+  voucher: any,
+  matchedRelease: any | null,
+  session: LrAgentSession
+): ResolvedSaleCommissionStatus {
+  const grossComm = Number(voucher.amount_released) || 0
+  const netComm = Number(voucher.total_amount) || 0
+  const client = String(voucher.client_name || "Unknown Client").replace(/\s+/g, " ").trim()
+  const developer = String(voucher.developer_name || "Unknown Developer").replace(/\s+/g, " ").trim()
+  const voucherNum = String(voucher.voucher_number || "")
+  const commStatusLabel = voucher.commission_status || voucher.slip_type || "Commission Voucher"
+
+  const potFiles = Array.isArray(matchedRelease?.pot_files) ? matchedRelease.pot_files : []
+  const hasPot = potFiles.length > 0
+  const emailHistory = Array.isArray(matchedRelease?.email_history) ? matchedRelease.email_history : []
+  const latestEmail = emailHistory.length > 0 ? emailHistory[0] : null
+  const emailedAt = latestEmail?.sent_at || null
+
+  const releaseStatusKey = String(matchedRelease?.status || "").toLowerCase()
+  const isReleased = Boolean(matchedRelease && releaseStatusKey === "approved" && (hasPot || emailedAt))
+
+  const stage1: CommissionStageStep = {
+    key: "payment",
+    label: "Developer Payment / Sale",
+    state: "completed",
+    detail: voucher.project_name
+      ? `${developer} • ${voucher.project_name}${voucher.unit_number ? ` (${voucher.unit_number})` : ""}`
+      : `Verified under ${developer}`,
+    timestamp: voucher.reservation_date || null,
+  }
+
+  const stage2: CommissionStageStep = {
+    key: "report",
+    label: "Commission Report",
+    state: "completed",
+    detail: voucher.source_commission_report_number
+      ? `Report #${voucher.source_commission_report_number}`
+      : `Processed directly to Voucher (${commStatusLabel})`,
+    timestamp: voucher.created_at || null,
+  }
+
+  const stage3: CommissionStageStep = {
+    key: "voucher",
+    label: "Commission Voucher",
+    state: "completed",
+    detail: `Voucher #${voucherNum} (${formatPhp(netComm)} Net • ${voucher.slip_type || commStatusLabel})`,
+    timestamp: voucher.created_at || null,
+  }
+
+  const stage4: CommissionStageStep = {
+    key: "release",
+    label: "Commission Release & POT",
+    state: isReleased ? "completed" : matchedRelease ? "current" : "pending",
+    detail: matchedRelease
+      ? `${matchedRelease.title} — ${formatReleaseStatusLabel(matchedRelease.status)}${
+          hasPot ? " • POT Attached" : ""
+        }${emailedAt ? " • Sent to Team" : ""}`
+      : "Not yet merged into a Commission Release batch",
+    timestamp: emailedAt || matchedRelease?.updated_at || matchedRelease?.created_at || null,
+  }
+
+  let stageIndex = 3
+  let overallBadge = "Voucher Created"
+  let overallTone: ResolvedSaleCommissionStatus["overallTone"] = "blue"
+  let headline = `Voucher #${voucherNum} created (${formatPhp(netComm)} Net)`
+  let friendlyExplanation = `Great news! Your commission for ${client} (${developer}) already has **Commission Voucher #${voucherNum}** created on ${
+    voucher.created_at ? new Date(voucher.created_at).toLocaleDateString() : "file"
+  } — Gross ${formatPhp(grossComm)}, Net ${formatPhp(netComm)} (${commStatusLabel}). It is currently waiting to be merged into a Commission Release batch.`
+  let nextAction = "Accounting will include this voucher in the next team release batch."
+
+  if (isReleased) {
+    stageIndex = 4
+    overallBadge = "Released & Sent"
+    overallTone = "emerald"
+    headline = `Released under "${matchedRelease.title}"`
+    friendlyExplanation = `Great news! Your commission for ${client} (${developer}) — Net ${formatPhp(netComm)} under **Voucher #${voucherNum}** — is already **Approved & Released** in "${matchedRelease.title}"${
+      hasPot ? " with Proof of Transfer attached" : ""
+    }${emailedAt ? ` and emailed to your team on ${new Date(emailedAt).toLocaleDateString()}` : ""}.`
+    nextAction = "Check with your Team Leader for the release copy/POT, or message Accounting below if you still haven't received your payout."
+  } else if (matchedRelease) {
+    stageIndex = 4
+    overallBadge = formatReleaseStatusLabel(matchedRelease.status)
+    overallTone = releaseStatusKey === "approved" ? "emerald" : "amber"
+    headline = `In Release "${matchedRelease.title}" — ${formatReleaseStatusLabel(matchedRelease.status)}`
+    if (releaseStatusKey === "for_invoice_issuance") {
+      friendlyExplanation = `Your commission for ${client} (${developer}) is under **Voucher #${voucherNum}** (Net ${formatPhp(netComm)}) and batched in Release "${matchedRelease.title}". It is currently waiting for **Invoice Issuance / BIR Form 2307** before final approval and transfer.`
+      nextAction = "Make sure your Official Sales Invoice / BIR Form 2307 has been submitted to Accounting or your Team Leader."
+    } else if (releaseStatusKey === "for_approval") {
+      friendlyExplanation = `Your commission for ${client} (${developer}) is batched under Release "${matchedRelease.title}" (**Voucher #${voucherNum}**, Net ${formatPhp(netComm)}) and is currently **For Approval** by management.`
+      nextAction = "No action needed from you right now — once approved, Accounting will process the transfer and attach the POT."
+    } else {
+      friendlyExplanation = `Your commission for ${client} (${developer}) is **Approved** under Release "${matchedRelease.title}" (**Voucher #${voucherNum}**, Net ${formatPhp(netComm)}) and is queued for bank transfer / POT upload.`
+      nextAction = "Accounting is finalizing the transfer and Proof of Transfer."
+    }
+  }
+
+  return {
+    breakdownUuid: `voucher-${voucher.id}`,
+    lrsalesid: voucher.lrsales_id ? String(voucher.lrsales_id) : null,
+    agentName: voucher.agent_name || session.name,
+    client,
+    developer,
+    reservationDate: voucher.reservation_date || null,
+    commType: commStatusLabel,
+    grossComm,
+    netComm,
+    stageIndex,
+    overallBadge,
+    overallTone,
+    headline,
+    friendlyExplanation,
+    nextAction,
+    reportNumber: voucher.source_commission_report_number || null,
+    reportStatus: null,
+    breakdownStatus: commStatusLabel,
+    voucherNumber: voucherNum,
+    releaseTitle: matchedRelease?.title || null,
+    releaseStatus: matchedRelease?.status || null,
+    potUploaded: hasPot,
+    emailedToTeamAt: emailedAt,
+    secretaryRemarks: null,
+    accountingRemarks: null,
+    attachmentCategories: [],
+    stages: [stage1, stage2, stage3, stage4],
+  }
+}
+
+/**
+ * Enrich scoped breakdown rows AND direct vouchers across all 4 stages:
  * Sale/Cheque -> Commission Report -> Commission Voucher -> Commission Release
  */
-async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleCommissionStatus[]> {
-  if (rows.length === 0) return []
+async function fetchAllScopedCommissionStatuses(
+  session: LrAgentSession
+): Promise<ResolvedSaleCommissionStatus[]> {
   const sb = getAdminClient()
+  const [rows, directVouchers] = await Promise.all([
+    fetchScopedBreakdownRows(session),
+    fetchScopedDirectVouchers(session),
+  ])
+
+  if (rows.length === 0 && directVouchers.length === 0) return []
 
   const reportUuids = Array.from(new Set(rows.map((r) => r.commission_report_uuid).filter(Boolean)))
   const salesUuids = Array.from(new Set(rows.map((r) => r.sales_uuid).filter(Boolean)))
   const breakdownUuids = rows.map((r) => r.uuid).filter(Boolean)
 
-  const [reportsRes, salesRes, vouchersRes] = await Promise.all([
+  const [reportsRes, salesRes, linkedVouchersRes] = await Promise.all([
     reportUuids.length > 0
       ? sb
           .from("commission_report")
@@ -203,8 +398,9 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
     breakdownUuids.length > 0
       ? sb
           .from("commission_vouchers")
-          .select("id, voucher_number, source_agent_breakdown_uuid, source_commission_report_uuid, recipient_role, gross_commission, net_commission, status, created_at")
+          .select("*")
           .in("source_agent_breakdown_uuid", breakdownUuids)
+          .eq("is_deleted", false)
       : Promise.resolve({ data: [] as any[] }),
   ])
 
@@ -214,17 +410,29 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
   const salesMap = new Map<string, any>()
   for (const s of salesRes.data || []) salesMap.set(String(s.id), s)
 
+  const allVouchersMap = new Map<string, any>()
+  for (const v of linkedVouchersRes.data || []) allVouchersMap.set(v.id, v)
+  for (const v of directVouchers) allVouchersMap.set(v.id, v)
+
   const vouchersByBreakdown = new Map<string, any[]>()
+  const vouchersByLrSalesId = new Map<string, any[]>()
   const allVoucherIds: string[] = []
   const allVoucherNums: string[] = []
-  for (const v of vouchersRes.data || []) {
-    const key = v.source_agent_breakdown_uuid
-    if (!key) continue
-    if (!vouchersByBreakdown.has(key)) vouchersByBreakdown.set(key, [])
-    vouchersByBreakdown.get(key)!.push(v)
+
+  allVouchersMap.forEach((v) => {
     if (v.id) allVoucherIds.push(v.id)
     if (v.voucher_number) allVoucherNums.push(String(v.voucher_number))
-  }
+    if (v.source_agent_breakdown_uuid) {
+      const k = v.source_agent_breakdown_uuid
+      if (!vouchersByBreakdown.has(k)) vouchersByBreakdown.set(k, [])
+      vouchersByBreakdown.get(k)!.push(v)
+    }
+    if (v.lrsales_id) {
+      const lk = String(v.lrsales_id)
+      if (!vouchersByLrSalesId.has(lk)) vouchersByLrSalesId.set(lk, [])
+      vouchersByLrSalesId.get(lk)!.push(v)
+    }
+  })
 
   // Fetch releases that contain any of these vouchers
   let releasesList: any[] = []
@@ -237,25 +445,39 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
     releasesList = relData || []
   }
 
-  return rows.map((row) => {
+  const findReleaseForVoucher = (voucher: any | null) => {
+    if (!voucher) return null
+    return (
+      releasesList.find((rel) => {
+        const ids = Array.isArray(rel.voucher_ids) ? rel.voucher_ids.map(String) : []
+        const nums = Array.isArray(rel.voucher_numbers) ? rel.voucher_numbers.map(String) : []
+        return (
+          (voucher.id && ids.includes(String(voucher.id))) ||
+          (voucher.voucher_number && nums.includes(String(voucher.voucher_number)))
+        )
+      }) || null
+    )
+  }
+
+  const consumedVoucherIds = new Set<string>()
+  const results: ResolvedSaleCommissionStatus[] = []
+
+  // 1. Build statuses for all commission_agent_breakdown rows
+  for (const row of rows) {
     const report = reportMap.get(row.commission_report_uuid)
     const sale = row.sales_uuid ? salesMap.get(String(row.sales_uuid)) : null
-    const linkedVouchers = vouchersByBreakdown.get(row.uuid) || []
+    const linkedVouchers =
+      vouchersByBreakdown.get(row.uuid) ||
+      (row.lrsalesid ? vouchersByLrSalesId.get(String(row.lrsalesid)) : undefined) ||
+      []
     const agentVoucher =
       linkedVouchers.find((v) => String(v.recipient_role || "agent") === "agent") ||
       linkedVouchers[0] ||
       null
 
-    const matchedRelease = agentVoucher
-      ? releasesList.find((rel) => {
-          const ids = Array.isArray(rel.voucher_ids) ? rel.voucher_ids.map(String) : []
-          const nums = Array.isArray(rel.voucher_numbers) ? rel.voucher_numbers.map(String) : []
-          return (
-            (agentVoucher.id && ids.includes(String(agentVoucher.id))) ||
-            (agentVoucher.voucher_number && nums.includes(String(agentVoucher.voucher_number)))
-          )
-        }) || null
-      : null
+    if (agentVoucher?.id) consumedVoucherIds.add(agentVoucher.id)
+
+    const matchedRelease = findReleaseForVoucher(agentVoucher)
 
     const agentAttachments = parseAttachmentsSafe(row.attachments)
     const reportAccAttachments = parseAttachmentsSafe(report?.accounting_pot)
@@ -277,10 +499,9 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
     const latestEmail = emailHistory.length > 0 ? emailHistory[0] : null
     const emailedAt = latestEmail?.sent_at || null
 
-    const grossComm = Number(row.comm) || 0
-    const netComm = Number(row.agent_net_comm) || Number(agentVoucher?.net_commission) || 0
+    const grossComm = Number(row.comm) || Number(agentVoucher?.amount_released) || 0
+    const netComm = Number(row.agent_net_comm) || Number(agentVoucher?.total_amount) || 0
 
-    // Stage 1: Developer Payment / Sale
     const hasPayment = Boolean(sale?.invoice_number || sale?.date_deposited || row.invoice_number)
     const stage1: CommissionStageStep = {
       key: "payment",
@@ -296,7 +517,6 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
       timestamp: sale?.date_deposited || sale?.pickup_date || null,
     }
 
-    // Stage 2: Commission Report
     const reportStatusKey = String(report?.status || "").toLowerCase().replace(/ /g, "_")
     const reportCancelled = reportStatusKey === "cancelled"
     const reportApproved = reportStatusKey === "approved"
@@ -314,7 +534,6 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
       timestamp: report?.updated_at || report?.created_at || row.created_at || null,
     }
 
-    // Stage 3: Commission Voucher
     const stage3: CommissionStageStep = {
       key: "voucher",
       label: "Commission Voucher",
@@ -325,17 +544,12 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
       timestamp: agentVoucher?.created_at || null,
     }
 
-    // Stage 4: Release & Payout
     const releaseStatusKey = String(matchedRelease?.status || "").toLowerCase()
     const isReleased = Boolean(matchedRelease && releaseStatusKey === "approved" && (hasPot || emailedAt))
     const stage4: CommissionStageStep = {
       key: "release",
       label: "Commission Release & POT",
-      state: isReleased
-        ? "completed"
-        : matchedRelease
-          ? "current"
-          : "pending",
+      state: isReleased ? "completed" : matchedRelease ? "current" : "pending",
       detail: matchedRelease
         ? `${matchedRelease.title} — ${formatReleaseStatusLabel(matchedRelease.status)}${
             hasPot ? " • POT Attached" : ""
@@ -344,7 +558,6 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
       timestamp: emailedAt || matchedRelease?.updated_at || matchedRelease?.created_at || null,
     }
 
-    // Determine overall summary, tone, headline, and friendly Penny message
     let stageIndex = 2
     let overallBadge = formatReportStatusLabel(report?.status || row.status)
     let overallTone: ResolvedSaleCommissionStatus["overallTone"] = "blue"
@@ -400,7 +613,7 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
           : "Accounting is currently reviewing/verifying this commission report before generating the voucher."
     }
 
-    return {
+    results.push({
       breakdownUuid: row.uuid,
       lrsalesid: row.lrsalesid ? String(row.lrsalesid) : null,
       agentName: row.agent_name || session.name,
@@ -428,8 +641,17 @@ async function enrichBreakdownsToStatuses(rows: any[]): Promise<ResolvedSaleComm
       accountingRemarks: row.accounting_remarks || null,
       attachmentCategories: allCategories,
       stages: [stage1, stage2, stage3, stage4],
-    }
-  })
+    })
+  }
+
+  // 2. Append standalone direct vouchers (created directly on Vouchers page without a report breakdown)
+  for (const v of directVouchers) {
+    if (consumedVoucherIds.has(v.id)) continue
+    const matchedRelease = findReleaseForVoucher(v)
+    results.push(buildStatusFromDirectVoucher(v, matchedRelease, session))
+  }
+
+  return results
 }
 
 export async function getAgentSalesOverview(
@@ -451,10 +673,8 @@ export async function getAgentSalesOverview(
   }> = [],
   includeUnmatchedLrsync = true
 ): Promise<AgentSaleListItem[]> {
-  const rows = await fetchScopedBreakdownRows(session)
-  const enriched = await enrichBreakdownsToStatuses(rows)
+  const enriched = await fetchAllScopedCommissionStatuses(session)
 
-  // Index LRSync records by lrsalesid and normalized client+developer
   const byLrId = new Map<string, ResolvedSaleCommissionStatus>()
   const byClientDev = new Map<string, ResolvedSaleCommissionStatus>()
   for (const st of enriched) {
@@ -468,9 +688,8 @@ export async function getAgentSalesOverview(
   }
 
   const items: AgentSaleListItem[] = []
-  const usedBreakdowns = new Set<string>()
+  const usedKeys = new Set<string>()
 
-  // 1. Keep LRAPP's newest-first order and overlay LRSync accounting status if matched
   for (const ext of externalSales) {
     const cdKey = `${normalizeText(ext.client)}||${normalizeText(ext.developer)}`
     const matched =
@@ -478,7 +697,7 @@ export async function getAgentSalesOverview(
       byClientDev.get(cdKey)
 
     if (matched) {
-      usedBreakdowns.add(matched.breakdownUuid)
+      usedKeys.add(matched.breakdownUuid)
       items.push({
         key: `lr-${ext.lrsalesid || matched.breakdownUuid}`,
         breakdownUuid: matched.breakdownUuid,
@@ -493,6 +712,7 @@ export async function getAgentSalesOverview(
         grossComm: matched.grossComm,
         netComm: matched.netComm,
         reportNumber: matched.reportNumber,
+        voucherNumber: matched.voucherNumber,
         lrStatus: ext.status || null,
         isCancelled: Boolean(ext.is_cancelled),
         validationCode: ext.validation_code || null,
@@ -516,6 +736,7 @@ export async function getAgentSalesOverview(
         grossComm: ext.commission ?? null,
         netComm: null,
         reportNumber: null,
+        voucherNumber: null,
         lrStatus: ext.status || null,
         isCancelled: Boolean(ext.is_cancelled),
         validationCode: ext.validation_code || null,
@@ -531,10 +752,9 @@ export async function getAgentSalesOverview(
     }
   }
 
-  // 2. Also include any LRSync commission records not yet in this LR page (on page 1)
   if (includeUnmatchedLrsync) {
     for (const st of enriched) {
-      if (usedBreakdowns.has(st.breakdownUuid)) continue
+      if (usedKeys.has(st.breakdownUuid)) continue
       items.push({
         key: `bd-${st.breakdownUuid}`,
         breakdownUuid: st.breakdownUuid,
@@ -545,6 +765,7 @@ export async function getAgentSalesOverview(
         grossComm: st.grossComm,
         netComm: st.netComm,
         reportNumber: st.reportNumber,
+        voucherNumber: st.voucherNumber,
         quickStatus: st.overallBadge,
         quickTone: st.overallTone,
         hasLrsyncRecord: true,
@@ -568,8 +789,8 @@ export async function resolveCommissionFollowUp(
   found: boolean
   matches: ResolvedSaleCommissionStatus[]
 }> {
-  const rows = await fetchScopedBreakdownRows(session)
-  if (rows.length === 0) {
+  const allStatuses = await fetchAllScopedCommissionStatuses(session)
+  if (allStatuses.length === 0) {
     return { found: false, matches: [] }
   }
 
@@ -577,16 +798,16 @@ export async function resolveCommissionFollowUp(
     params.breakdownUuid || params.lrsalesid || params.clientName
   )
 
-  let matched: any[] = []
+  let matched: ResolvedSaleCommissionStatus[] = []
 
-  // 1. Exact breakdownUuid match
+  // 1. Exact breakdownUuid / voucher id match
   if (params.breakdownUuid) {
-    matched = rows.filter((r) => r.uuid === params.breakdownUuid)
+    matched = allStatuses.filter((s) => s.breakdownUuid === params.breakdownUuid)
   }
 
-  // 2. Exact lrsalesid match
+  // 2. Exact lrsalesid match (matches BOTH commission_agent_breakdown.lrsalesid AND commission_vouchers.lrsales_id!)
   if (matched.length === 0 && params.lrsalesid) {
-    matched = rows.filter((r) => String(r.lrsalesid || "") === String(params.lrsalesid))
+    matched = allStatuses.filter((s) => String(s.lrsalesid || "") === String(params.lrsalesid))
   }
 
   // 3. Strict client (+ developer) match when a specific sale was selected
@@ -598,15 +819,15 @@ export async function resolveCommissionFollowUp(
     const qDev = normalizeText(params.developerName)
 
     if (clientWords.length > 0) {
-      matched = rows.filter((r) => {
-        const rc = normalizeText(r.client)
+      matched = allStatuses.filter((s) => {
+        const rc = normalizeText(s.client)
         if (!rc) return false
         const exactOrAllWords =
           rc === qClient || clientWords.every((w) => rc.includes(w))
         if (!exactOrAllWords) return false
 
         if (qDev) {
-          const rd = normalizeText(r.developer)
+          const rd = normalizeText(s.developer)
           if (rd && !rd.includes(qDev) && !qDev.includes(rd)) {
             const devWords = qDev.split(" ").filter((w) => w.length >= 3)
             const devOverlap = devWords.some((w) => rd.includes(w))
@@ -618,17 +839,11 @@ export async function resolveCommissionFollowUp(
     }
   }
 
-  // If a specific sale was clicked and none of the strict checks matched,
-  // DO NOT fall back to loose keyword search (which would show unrelated sales).
   if (isSpecificSaleLookup) {
-    if (matched.length === 0) {
-      return { found: false, matches: [] }
-    }
-    const enriched = await enrichBreakdownsToStatuses(matched.slice(0, 3))
-    return { found: enriched.length > 0, matches: enriched }
+    return { found: matched.length > 0, matches: matched.slice(0, 3) }
   }
 
-  // 4. Free-text query match (requires ALL non-stopword tokens to match!)
+  // 4. Free-text query match (requires ALL non-stopword tokens to match)
   if (matched.length === 0 && params.query) {
     const stopWords = new Set([
       "hi", "hello", "hey", "please", "pls", "check", "status", "commission", "comm",
@@ -641,19 +856,14 @@ export async function resolveCommissionFollowUp(
       .filter((w) => w.length >= 2 && !stopWords.has(w))
 
     if (words.length > 0) {
-      matched = rows.filter((r) => {
+      matched = allStatuses.filter((s) => {
         const hay = normalizeText(
-          `${r.client || ""} ${r.developer || ""} ${r.commission_report_number || ""} ${r.invoice_number || ""} ${r.lrsalesid || ""}`
+          `${s.client || ""} ${s.developer || ""} ${s.reportNumber || ""} ${s.voucherNumber || ""} ${s.lrsalesid || ""}`
         )
         return words.every((w) => hay.includes(w))
       })
     }
   }
 
-  if (matched.length === 0) {
-    return { found: false, matches: [] }
-  }
-
-  const enriched = await enrichBreakdownsToStatuses(matched.slice(0, 5))
-  return { found: enriched.length > 0, matches: enriched }
+  return { found: matched.length > 0, matches: matched.slice(0, 5) }
 }
