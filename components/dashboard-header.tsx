@@ -31,6 +31,8 @@ import {
   FolderOpen,
   Plug,
   Mail,
+  MessageSquare,
+  Sparkles,
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -269,6 +271,22 @@ export function DashboardHeader() {
         href: (slug) => `/dashboard/${slug}/releases`,
         icon: Layers,
         roles: ["super_admin", "secretary"],
+        group: "commissions",
+      },
+      {
+        label: "Follow-Up Tickets",
+        description: "Agent commission inquiry threads",
+        href: (slug) => `/dashboard/${slug}/commission-tickets`,
+        icon: MessageSquare,
+        roles: ["super_admin", "admin", "secretary"],
+        group: "commissions",
+      },
+      {
+        label: "Agent Chatbot (Penny)",
+        description: "LR agent commission status portal",
+        href: () => `/commission-assistant`,
+        icon: Sparkles,
+        roles: ["super_admin", "admin", "secretary"],
         group: "commissions",
       },
       {
