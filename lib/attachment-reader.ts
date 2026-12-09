@@ -6,6 +6,7 @@ import { supabase } from "@/lib/supabase/client"
 import { compressImageFile, loadPdfJs } from "@/lib/image-compress"
 import { formatS3Url } from "@/utils/s3-url"
 import type { AnalyzeAttachmentResponse, AttachmentReading } from "@/lib/attachment-reading"
+import type { SaleMatchResponse } from "@/lib/attachment-sale-match"
 
 export { readingToColumns, failedReadingColumns } from "@/lib/attachment-reading"
 
@@ -427,6 +428,27 @@ export async function readAttachmentWithAi(input: {
     throw new AttachmentReadError(data?.error || `AI reading failed (HTTP ${res.status})`, Boolean(data?.saved))
   }
   return { reading: data.reading, model: data.model || null, saved: Boolean(data.saved) }
+}
+
+/** Links a saved reading to an agent's LR sale (server matches + saves). Never throws. */
+export async function matchSaleForRecord(recordId: string, force = false): Promise<SaleMatchResponse> {
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+    const res = await fetch("/api/attachment-sale-match", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+      },
+      body: JSON.stringify({ recordId, force }),
+    })
+    const data = (await res.json().catch(() => null)) as SaleMatchResponse | null
+    return data || { ok: false, error: `Sale match failed (HTTP ${res.status})` }
+  } catch (err: any) {
+    return { ok: false, error: err?.message || "Sale match failed" }
+  }
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

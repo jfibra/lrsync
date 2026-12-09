@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse, after } from "next/server"
-import { createClient, type SupabaseClient } from "@supabase/supabase-js"
+import type { SupabaseClient } from "@supabase/supabase-js"
 import { z } from "zod"
-import { createServerClient } from "@/lib/supabase/server"
+import { getUserClientFromRequest } from "@/lib/supabase/user-client-from-request"
 import {
   ATTACHMENT_READINGS_TABLE,
   failedReadingColumns,
@@ -91,35 +91,6 @@ function toKeyFields(val: unknown): AttachmentKeyField[] {
     if (out.length >= 20) break
   }
   return out
-}
-
-/** Returns a Supabase client acting as the signed-in user (RLS applies), or null if not signed in. */
-async function getUserClient(request: NextRequest): Promise<SupabaseClient | null> {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-  if (!supabaseUrl || !supabaseAnonKey) return null
-
-  const authHeader = request.headers.get("authorization") || ""
-  if (authHeader.toLowerCase().startsWith("bearer ")) {
-    const token = authHeader.slice(7).trim()
-    if (token) {
-      const supabase = createClient(supabaseUrl, supabaseAnonKey, {
-        auth: { autoRefreshToken: false, persistSession: false },
-        global: { headers: { Authorization: `Bearer ${token}` } },
-      })
-      const { data, error } = await supabase.auth.getUser(token)
-      if (!error && data?.user) return supabase
-    }
-  }
-
-  try {
-    const serverSupabase = await createServerClient()
-    const { data, error } = await serverSupabase.auth.getUser()
-    if (!error && data?.user) return serverSupabase
-  } catch {
-    // ignore cookie fallback error
-  }
-  return null
 }
 
 function buildPrompt(fileName: string, fileKind: "image" | "pdf", pageCount: number, imageCount: number, pdfText: string | null) {
@@ -312,7 +283,7 @@ async function runReading(input: ReadRequest, db: SupabaseClient): Promise<Analy
 
 export async function POST(request: NextRequest) {
   try {
-    const db = await getUserClient(request)
+    const db = await getUserClientFromRequest(request)
     if (!db) {
       return NextResponse.json({ ok: false, error: "Unauthorized" } satisfies AnalyzeAttachmentResponse, { status: 401 })
     }

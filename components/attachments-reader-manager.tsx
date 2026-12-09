@@ -14,11 +14,13 @@ import {
   readingToColumns,
   failedReadingColumns,
   AttachmentReadError,
+  matchSaleForRecord,
   uploadReaderFile,
   type ReaderFileKind,
   type ReaderSourceFile,
 } from "@/lib/attachment-reader"
 import type { AttachmentKeyField, AttachmentReading } from "@/lib/attachment-reading"
+import { manualSaleColumns, type LrSaleCandidate, type SaleMatchResult, type SaleMatchStatus } from "@/lib/attachment-sale-match"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -46,6 +48,8 @@ import {
   FileArchive,
   FileText,
   Image as ImageIcon,
+  Link2,
+  Link2Off,
   Loader2,
   RefreshCw,
   RotateCw,
@@ -54,6 +58,7 @@ import {
   Sparkles,
   Trash2,
   UploadCloud,
+  UserCheck,
   X,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -64,7 +69,7 @@ interface AttachmentsReaderManagerProps {
   role: StaffRole
 }
 
-type QueueStatus = "queued" | "reducing" | "uploading" | "reading" | "done" | "error"
+type QueueStatus = "queued" | "reducing" | "uploading" | "reading" | "matching" | "done" | "error"
 
 interface QueueItem {
   key: string
@@ -76,6 +81,7 @@ interface QueueItem {
   error?: string
   savedWithoutReading?: boolean
   reading?: AttachmentReading
+  saleMatch?: SaleMatchResult
 }
 
 interface ReadingRow {
@@ -114,7 +120,26 @@ interface ReadingRow {
   uploaded_by_role: string | null
   created_at: string
   updated_at: string
+  // LR sale link (scripts/44); undefined until that migration is run
+  sale_match_status?: SaleMatchStatus | null
+  sale_match_method?: "auto" | "manual" | null
+  sale_match_score?: number | null
+  sale_match_note?: string | null
+  sale_match_candidates?: LrSaleCandidate[] | null
+  sale_matched_at?: string | null
+  lr_sales_id?: string | null
+  lr_agent_id?: string | null
+  lr_agent_name?: string | null
+  lr_client_name?: string | null
+  lr_developer?: string | null
+  lr_project?: string | null
+  lr_unit?: string | null
+  lr_tcp?: number | null
+  lr_reservation_date?: string | null
+  lr_sale_status?: string | null
 }
+
+type SaleFilter = "all" | "matched" | "possible" | "not_found" | "unchecked"
 
 type SortKey = "newest" | "oldest" | "document_date" | "tcp" | "broker_share"
 
@@ -131,6 +156,7 @@ const STATUS_LABEL: Record<QueueStatus, string> = {
   reducing: "Reducing size",
   uploading: "Uploading",
   reading: "AI reading",
+  matching: "Finding sale",
   done: "Done",
   error: "Failed",
 }
@@ -205,6 +231,10 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(25)
   const [docTypes, setDocTypes] = useState<string[]>([])
+  const [saleFilter, setSaleFilter] = useState<SaleFilter>("all")
+  // Whether scripts/44 (LR sale link columns) has been run
+  const [saleColumns, setSaleColumns] = useState<"unknown" | "ready" | "missing">("unknown")
+  const saleReady = saleColumns === "ready"
   const fetchSeqRef = useRef(0)
 
   // ----- Upload queue state -----
@@ -222,8 +252,53 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   const [rereadingIds, setRereadingIds] = useState<Set<string>>(new Set())
   const [deleteRow, setDeleteRow] = useState<ReadingRow | null>(null)
   const [deleting, setDeleting] = useState(false)
-  const [bulkProgress, setBulkProgress] = useState<{ done: number; failed: number; total: number } | null>(null)
+  const [bulkProgress, setBulkProgress] = useState<{
+    label: string
+    done: number
+    failed: number
+    total: number
+  } | null>(null)
   const bulkCancelRef = useRef(false)
+  const [matchingIds, setMatchingIds] = useState<Set<string>>(new Set())
+
+  const probeSaleColumns = useCallback(async () => {
+    const { error } = await supabase.from(TABLE).select("sale_match_status").limit(1)
+    setSaleColumns(error ? "missing" : "ready")
+  }, [])
+
+  useEffect(() => {
+    probeSaleColumns()
+  }, [probeSaleColumns])
+
+  const saleColumnsRef = useRef(saleColumns)
+  saleColumnsRef.current = saleColumns
+
+  const markMatching = (id: string, on: boolean) =>
+    setMatchingIds((prev) => {
+      const next = new Set(prev)
+      if (on) next.add(id)
+      else next.delete(id)
+      return next
+    })
+
+  /** Server links the record to an LR sale (agent + LR sales ID) and saves it. Never throws. */
+  const runSaleMatch = useCallback(async (recordId: string, force: boolean) => {
+    if (saleColumnsRef.current === "missing") return null
+    markMatching(recordId, true)
+    try {
+      const res = await matchSaleForRecord(recordId, force)
+      if (res.migrationMissing) setSaleColumns("missing")
+      return res
+    } finally {
+      markMatching(recordId, false)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const refreshViewRow = async (id: string) => {
+    const { data } = await supabase.from(TABLE).select("*").eq("id", id).maybeSingle()
+    if (data) setViewRow((current) => (current?.id === id ? (data as ReadingRow) : current))
+  }
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(sanitizeSearch(search)), 300)
@@ -232,7 +307,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
 
   useEffect(() => {
     setPage(1)
-  }, [debouncedSearch, docTypeFilter, statusFilter, sortKey, pageSize])
+  }, [debouncedSearch, docTypeFilter, statusFilter, saleFilter, sortKey, pageSize])
 
   const buildFilteredQuery = useCallback(
     (columns: string, withCount: boolean) => {
@@ -256,6 +331,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
             "tin",
             "ai_summary",
             "uploaded_by_name",
+            ...(saleReady ? ["lr_agent_name", "lr_sales_id", "lr_client_name"] : []),
           ]
             .map((col) => `${col}.ilike.${s}`)
             .join(",")
@@ -263,9 +339,14 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
       }
       if (docTypeFilter !== "all") q = q.eq("document_type", docTypeFilter)
       if (statusFilter !== "all") q = q.eq("status", statusFilter)
+      if (saleReady && saleFilter !== "all") {
+        if (saleFilter === "unchecked") q = q.is("sale_match_status", null).not("buyer_name", "is", null)
+        else if (saleFilter === "not_found") q = q.in("sale_match_status", ["not_found", "error"])
+        else q = q.eq("sale_match_status", saleFilter)
+      }
       return q
     },
-    [debouncedSearch, docTypeFilter, statusFilter]
+    [debouncedSearch, docTypeFilter, statusFilter, saleFilter, saleReady]
   )
 
   const fetchRecords = useCallback(async () => {
@@ -348,6 +429,32 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
     },
     []
   )
+
+  const autoMatchStartedRef = useRef(false)
+  useEffect(() => {
+    if (saleColumns !== "ready" || autoMatchStartedRef.current) return
+    autoMatchStartedRef.current = true
+    ;(async () => {
+      const { data, error } = await supabase
+        .from(TABLE)
+        .select("id")
+        .eq("is_deleted", false)
+        .eq("status", "completed")
+        .is("sale_match_status", null)
+        .order("created_at", { ascending: false })
+        .limit(300)
+      if (error || !data || data.length === 0) return
+      let next = 0
+      const worker = async () => {
+        while (next < data.length) {
+          const { id } = data[next++] as { id: string }
+          await runSaleMatch(id, false)
+          scheduleRefresh()
+        }
+      }
+      await Promise.all([worker(), worker(), worker()])
+    })()
+  }, [saleColumns, runSaleMatch, scheduleRefresh])
 
   // ----- Upload pipeline -----
   const updateItem = useCallback((key: string, patch: Partial<QueueItem>) => {
@@ -433,7 +540,13 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
               .eq("id", recordId)
             if (updateError) throw updateError
           }
-          updateItem(job.key, { status: "done", reading })
+          // Link to the agent's LR sale (records "no buyer" too, so every file says whether it can be linked)
+          let saleMatch: SaleMatchResult | undefined
+          if (saleColumnsRef.current !== "missing") {
+            updateItem(job.key, { status: "matching", reading })
+            saleMatch = (await runSaleMatch(recordId, false))?.match
+          }
+          updateItem(job.key, { status: "done", reading, saleMatch })
           ok = true
         } catch (aiErr: any) {
           const message = aiErr?.message || "AI reading failed"
@@ -454,7 +567,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
         }
       }
     },
-    [role, scheduleRefresh, updateItem]
+    [role, runSaleMatch, scheduleRefresh, updateItem]
   )
 
   const pump = useCallback(() => {
@@ -585,6 +698,8 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
         if (error) throw error
       }
       setViewRow((current) => (current?.id === row.id ? ({ ...current, ...columns } as ReadingRow) : current))
+      await runSaleMatch(row.id, false)
+      await refreshViewRow(row.id)
     } catch (err: any) {
       const message = err?.message || "Re-read failed"
       if (!(err instanceof AttachmentReadError && err.savedByServer)) {
@@ -671,6 +786,80 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
     }
   }
 
+  /** Loads every record matching the current search / filters (all pages, up to 5,000). */
+  const loadFilteredTargets = async <T,>(columns: string): Promise<T[] | null> => {
+    const out: T[] = []
+    for (let from = 0; out.length < 5000; from += 1000) {
+      const { data, error } = await buildFilteredQuery(columns, false)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true })
+        .range(from, from + 999)
+      if (error) {
+        toast.error(error.message || "Could not load attachments")
+        return null
+      }
+      out.push(...((data || []) as T[]))
+      if (!data || data.length < 1000) break
+    }
+    return out
+  }
+
+  /** Runs `fn` over targets, 3 at a time, with progress + Stop. Returns counts. */
+  const runBulk = async <T extends { id: string }>(
+    label: string,
+    targets: T[],
+    fn: (row: T) => Promise<boolean>
+  ): Promise<{ done: number; failed: number; stopped: boolean }> => {
+    bulkCancelRef.current = false
+    let next = 0
+    let done = 0
+    let failed = 0
+    setBulkProgress({ label, done, failed, total: targets.length })
+    const worker = async () => {
+      while (!bulkCancelRef.current && next < targets.length) {
+        const row = targets[next++]
+        try {
+          if (await fn(row)) done++
+          else failed++
+        } catch {
+          failed++
+        } finally {
+          setBulkProgress({ label, done, failed, total: targets.length })
+          scheduleRefresh()
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker))
+    const stopped = bulkCancelRef.current
+    setBulkProgress(null)
+    fetchRecords()
+    fetchDocTypes()
+    return { done, failed, stopped }
+  }
+
+  const bulkToast = (verb: string, total: number, r: { done: number; failed: number; stopped: boolean }) => {
+    if (r.failed === 0 && !r.stopped) toast.success(`${verb} all ${r.done} attachment(s).`)
+    else
+      toast.warning(
+        `${r.stopped ? "Stopped. " : ""}${verb} ${r.done} of ${total}${r.failed ? `, ${r.failed} failed` : ""}${
+          r.stopped ? `, ${total - r.done - r.failed} not started` : ""
+        }.`
+      )
+  }
+
+  const logBulk = (action: string, description: string, meta: Record<string, unknown>) => {
+    const p = profileRef.current
+    if (!p?.id) return
+    logNotification(supabase, {
+      action,
+      user_uuid: p.id,
+      user_name: p.full_name || p.first_name || p.email || p.id,
+      user_email: p.email || user?.email || "",
+      description,
+      meta: JSON.stringify(meta),
+    })
+  }
+
   /** Re-reads every attachment matching the current search / filters (all pages). */
   const rereadAllFiltered = async () => {
     if (bulkProgress || totalCount === 0) return
@@ -682,70 +871,108 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
     ) {
       return
     }
-
-    const targets: RereadTarget[] = []
-    for (let from = 0; targets.length < 5000; from += 1000) {
-      const { data, error } = await buildFilteredQuery("id, file_url, file_kind, file_name", false)
-        .order("created_at", { ascending: false })
-        .order("id", { ascending: true })
-        .range(from, from + 999)
-      if (error) {
-        toast.error(error.message || "Could not load attachments to re-read")
-        return
+    const targets = await loadFilteredTargets<RereadTarget>("id, file_url, file_kind, file_name")
+    if (!targets || targets.length === 0) return
+    const r = await runBulk("Re-reading", targets, async (row) => {
+      markRereading(row.id, true)
+      try {
+        await rereadCore(row)
+        return true
+      } finally {
+        markRereading(row.id, false)
       }
-      targets.push(...((data || []) as RereadTarget[]))
-      if (!data || data.length < 1000) break
+    })
+    bulkToast("Re-read", targets.length, r)
+    logBulk(
+      "attachment_reader_bulk_reread",
+      `Attachments Reader: re-read ${r.done} of ${targets.length} attachment(s) with AI${r.failed ? ` (${r.failed} failed)` : ""}.`,
+      { total: targets.length, ...r }
+    )
+  }
+
+  /** Finds the agent's LR sale for every read attachment in the current list (manual confirmations kept). */
+  const matchAllFiltered = async () => {
+    if (bulkProgress || totalCount === 0 || !saleReady) return
+    const rows = await loadFilteredTargets<{ id: string; status: string; sale_match_method: string | null }>(
+      "id, status, sale_match_method"
+    )
+    if (!rows) return
+    const targets = rows.filter((r) => r.status === "completed" && r.sale_match_method !== "manual")
+    if (targets.length === 0) {
+      toast.info("Nothing to match: no read attachments without a confirmed sale in this list.")
+      return
     }
-    if (targets.length === 0) return
+    const r = await runBulk("Finding sales", targets, async (row) => {
+      const res = await runSaleMatch(row.id, false)
+      return Boolean(res?.ok)
+    })
+    bulkToast("Checked", targets.length, r)
+    logBulk(
+      "attachment_reader_bulk_sale_match",
+      `Attachments Reader: matched ${r.done} of ${targets.length} attachment(s) to LR sales${r.failed ? ` (${r.failed} failed)` : ""}.`,
+      { total: targets.length, ...r }
+    )
+  }
 
-    bulkCancelRef.current = false
-    let next = 0
-    let done = 0
-    let failed = 0
-    setBulkProgress({ done, failed, total: targets.length })
-
-    const worker = async () => {
-      while (!bulkCancelRef.current && next < targets.length) {
-        const row = targets[next++]
-        markRereading(row.id, true)
-        try {
-          await rereadCore(row)
-          done++
-        } catch {
-          failed++
-        } finally {
-          markRereading(row.id, false)
-          setBulkProgress({ done, failed, total: targets.length })
-          scheduleRefresh()
-        }
-      }
-    }
-    await Promise.all(Array.from({ length: CONCURRENCY }, worker))
-
-    const stopped = bulkCancelRef.current
-    setBulkProgress(null)
+  // ----- LR sale link: manual actions -----
+  const findSaleAgain = async (row: ReadingRow) => {
+    const res = await runSaleMatch(row.id, true)
+    if (!res) return
+    if (!res.ok) toast.error(res.error || "Could not search LR sales")
+    else if (res.match?.status === "matched") toast.success(`Linked to ${res.match.best?.agent_name || "agent"} (LR #${res.match.best?.lr_sales_id})`)
+    else if (res.match?.status === "possible") toast.info("Possible LR sale found. Please confirm it.")
+    else toast.info(res.match?.note || "No matching LR sale found.")
+    await refreshViewRow(row.id)
     fetchRecords()
-    fetchDocTypes()
-    const processed = done + failed
-    if (failed === 0 && !stopped) toast.success(`Re-read all ${done} attachment(s).`)
-    else
-      toast.warning(
-        `${stopped ? "Stopped. " : ""}Re-read ${done} of ${targets.length}${failed ? `, ${failed} failed` : ""}${
-          stopped ? `, ${targets.length - processed} not started` : ""
-        }.`
-      )
+  }
 
-    const p = profileRef.current
-    if (p?.id) {
-      logNotification(supabase, {
-        action: "attachment_reader_bulk_reread",
-        user_uuid: p.id,
-        user_name: p.full_name || p.first_name || p.email || p.id,
-        user_email: p.email || user?.email || "",
-        description: `Attachments Reader: re-read ${done} of ${targets.length} attachment(s) with AI${failed ? ` (${failed} failed)` : ""}.`,
-        meta: JSON.stringify({ total: targets.length, done, failed, stopped }),
-      })
+  const confirmSaleCandidate = async (row: ReadingRow, candidate: LrSaleCandidate) => {
+    const { error } = await supabase
+      .from(TABLE)
+      .update(manualSaleColumns(candidate, row.sale_match_candidates || []))
+      .eq("id", row.id)
+    if (error) {
+      toast.error(error.message || "Could not save the sale link")
+      return
     }
+    toast.success(`Linked to ${candidate.agent_name || "agent"} (LR #${candidate.lr_sales_id})`)
+    logBulk(
+      "attachment_reader_sale_confirmed",
+      `Attachments Reader: linked ${row.file_name} to LR sale #${candidate.lr_sales_id} (${candidate.agent_name || "agent"}).`,
+      { id: row.id, lr_sales_id: candidate.lr_sales_id }
+    )
+    await refreshViewRow(row.id)
+    fetchRecords()
+  }
+
+  const rejectSaleLink = async (row: ReadingRow) => {
+    const { error } = await supabase
+      .from(TABLE)
+      .update({
+        sale_match_status: "not_found",
+        sale_match_method: "manual",
+        sale_match_note: "Marked as not linked to any LR sale.",
+        sale_matched_at: new Date().toISOString(),
+        sale_match_score: null,
+        lr_sales_id: null,
+        lr_agent_id: null,
+        lr_agent_name: null,
+        lr_client_name: null,
+        lr_developer: null,
+        lr_project: null,
+        lr_unit: null,
+        lr_tcp: null,
+        lr_reservation_date: null,
+        lr_sale_status: null,
+      })
+      .eq("id", row.id)
+    if (error) {
+      toast.error(error.message || "Could not update the sale link")
+      return
+    }
+    toast.success("Marked as not linked to a sale")
+    await refreshViewRow(row.id)
+    fetchRecords()
   }
 
   const confirmDelete = async () => {
@@ -799,7 +1026,64 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
     return pages
   }, [currentPage, totalPages])
 
-  const hasFilters = Boolean(debouncedSearch) || docTypeFilter !== "all" || statusFilter !== "all"
+  const hasFilters =
+    Boolean(debouncedSearch) || docTypeFilter !== "all" || statusFilter !== "all" || (saleReady && saleFilter !== "all")
+
+  const saleBadge = (row: ReadingRow) => {
+    if (row.sale_match_status === "matched")
+      return (
+        <Badge variant="outline" className="border-emerald-300 bg-emerald-50 text-emerald-700 text-[10px] px-1.5 py-0">
+          {row.sale_match_method === "manual" ? "Confirmed" : "Matched"}
+        </Badge>
+      )
+    if (row.sale_match_status === "possible")
+      return (
+        <Badge variant="outline" className="border-amber-300 bg-amber-50 text-amber-800 text-[10px] px-1.5 py-0">
+          Possible · confirm
+        </Badge>
+      )
+    return null
+  }
+
+  const renderSaleCell = (row: ReadingRow) => {
+    if (matchingIds.has(row.id))
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs text-indigo-700">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          Finding sale…
+        </span>
+      )
+    if (!saleReady)
+      return row.agent_name ? (
+        <div className="text-xs text-slate-600">{row.agent_name}</div>
+      ) : (
+        <span className="text-slate-400">—</span>
+      )
+    const status = row.sale_match_status
+    if (status === "matched" || status === "possible")
+      return (
+        <button type="button" onClick={() => setViewRow(row)} className="text-left space-y-0.5">
+          <div className="font-medium text-slate-800 hover:text-indigo-700">{row.lr_agent_name || "—"}</div>
+          <div className="text-xs text-slate-500">LR #{row.lr_sales_id}</div>
+          {saleBadge(row)}
+        </button>
+      )
+    if (status === "not_found")
+      return (
+        <div className="text-xs text-slate-500">
+          {row.sale_match_method === "manual" ? "Not linked (marked)" : "No LR sale found"}
+        </div>
+      )
+    if (status === "no_buyer") return <div className="text-xs text-slate-400">No buyer on file</div>
+    if (status === "error")
+      return (
+        <div className="text-xs text-red-600" title={row.sale_match_note || ""}>
+          Sale search failed
+        </div>
+      )
+    if (row.status !== "completed") return <span className="text-slate-400">—</span>
+    return <div className="text-xs text-slate-400">Not checked yet</div>
+  }
 
   return (
     <div className="space-y-6">
@@ -820,6 +1104,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
             fetchRecords()
             fetchDocTypes()
             recoverStuckRows()
+            probeSaleColumns()
           }}
           variant="outline"
           disabled={loading}
@@ -828,6 +1113,19 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
           Refresh
         </Button>
       </div>
+
+      {!tableMissing && saleColumns === "missing" && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 flex gap-3">
+          <Link2 className="h-5 w-5 shrink-0 text-amber-600" />
+          <div>
+            <p className="font-semibold">Agent / LR sale linking is not set up yet</p>
+            <p className="mt-0.5">
+              Run <code className="rounded bg-amber-100 px-1">scripts/44-add-sale-link-to-attachment-readings.sql</code> in
+              the Supabase SQL Editor, then click Refresh. Files will then be matched to the agent&apos;s sale automatically.
+            </p>
+          </div>
+        </div>
+      )}
 
       {tableMissing && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 flex gap-3">
@@ -961,6 +1259,14 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                           ]
                             .filter(Boolean)
                             .join(" · ") || item.reading.summary}
+                          {item.saleMatch && (item.saleMatch.status === "matched" || item.saleMatch.status === "possible") && (
+                            <span className={item.saleMatch.status === "matched" ? "text-emerald-700" : "text-amber-700"}>
+                              {" "}
+                              · {item.saleMatch.status === "matched" ? "Agent" : "Possible agent"}{" "}
+                              {item.saleMatch.best?.agent_name} (LR #{item.saleMatch.best?.lr_sales_id})
+                            </span>
+                          )}
+                          {item.saleMatch?.status === "not_found" && <span className="text-slate-500"> · No LR sale found</span>}
                         </div>
                       )}
                       {item.status === "error" && (
@@ -1038,6 +1344,20 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                 <SelectItem value="failed">Failed</SelectItem>
               </SelectContent>
             </Select>
+            {saleReady && (
+              <Select value={saleFilter} onValueChange={(v) => setSaleFilter(v as SaleFilter)}>
+                <SelectTrigger className="w-[12rem] bg-white">
+                  <SelectValue placeholder="LR sale link" />
+                </SelectTrigger>
+                <SelectContent className="bg-white">
+                  <SelectItem value="all">All sale links</SelectItem>
+                  <SelectItem value="matched">Linked to a sale</SelectItem>
+                  <SelectItem value="possible">Possible, needs confirm</SelectItem>
+                  <SelectItem value="not_found">No sale found</SelectItem>
+                  <SelectItem value="unchecked">Not checked yet</SelectItem>
+                </SelectContent>
+              </Select>
+            )}
             <Select value={sortKey} onValueChange={(v) => setSortKey(v as SortKey)}>
               <SelectTrigger className="w-[12rem] bg-white">
                 <SelectValue placeholder="Sort" />
@@ -1058,6 +1378,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                   setSearch("")
                   setDocTypeFilter("all")
                   setStatusFilter("all")
+                  setSaleFilter("all")
                 }}
               >
                 <X className="h-4 w-4 mr-1" />
@@ -1077,7 +1398,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
             <div className="flex items-center gap-2">
               <span className="inline-flex items-center gap-1.5 text-indigo-700 font-medium">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                Re-reading {bulkProgress.done + bulkProgress.failed} of {bulkProgress.total}
+                {bulkProgress.label} {bulkProgress.done + bulkProgress.failed} of {bulkProgress.total}
                 {bulkProgress.failed > 0 ? ` · ${bulkProgress.failed} failed` : ""}
               </span>
               <Button size="sm" variant="outline" className="h-8" onClick={() => (bulkCancelRef.current = true)}>
@@ -1086,17 +1407,32 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
               </Button>
             </div>
           ) : (
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-8 border-indigo-200 text-indigo-700 hover:bg-indigo-50"
-              onClick={rereadAllFiltered}
-              disabled={totalCount === 0 || tableMissing || isProcessing}
-              title="Read every attachment in this list again with the latest AI rules"
-            >
-              <Sparkles className="h-4 w-4 mr-1.5" />
-              Re-read {hasFilters ? "filtered" : "all"} ({totalCount})
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {saleReady && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 border-emerald-200 text-emerald-700 hover:bg-emerald-50"
+                  onClick={matchAllFiltered}
+                  disabled={totalCount === 0 || isProcessing}
+                  title="Find the agent's LR sale for every read attachment in this list (confirmed links are kept)"
+                >
+                  <Link2 className="h-4 w-4 mr-1.5" />
+                  Match sales {hasFilters ? "(filtered)" : ""}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 border-indigo-200 text-indigo-700 hover:bg-indigo-50"
+                onClick={rereadAllFiltered}
+                disabled={totalCount === 0 || tableMissing || isProcessing}
+                title="Read every attachment in this list again with the latest AI rules"
+              >
+                <Sparkles className="h-4 w-4 mr-1.5" />
+                Re-read {hasFilters ? "filtered" : "all"} ({totalCount})
+              </Button>
+            </div>
           )}
         </div>
 
@@ -1107,6 +1443,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                 <th className="px-4 py-2.5 text-left font-semibold">File</th>
                 <th className="px-3 py-2.5 text-left font-semibold">Document</th>
                 <th className="px-3 py-2.5 text-left font-semibold">Buyer</th>
+                <th className="px-3 py-2.5 text-left font-semibold whitespace-nowrap">Agent / LR Sale</th>
                 <th className="px-3 py-2.5 text-left font-semibold">Developer / Project</th>
                 <th className="px-3 py-2.5 text-right font-semibold">TCP</th>
                 <th className="px-3 py-2.5 text-right font-semibold">Amount</th>
@@ -1119,14 +1456,14 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
             <tbody className="divide-y">
               {loading && records.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-16 text-center text-slate-500">
+                  <td colSpan={11} className="py-16 text-center text-slate-500">
                     <Loader2 className="h-6 w-6 animate-spin inline-block mr-2" />
                     Loading attachments…
                   </td>
                 </tr>
               ) : records.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-16 text-center text-slate-500">
+                  <td colSpan={11} className="py-16 text-center text-slate-500">
                     {hasFilters ? "No attachments match your filters." : "No attachments yet. Upload files above to get started."}
                   </td>
                 </tr>
@@ -1198,8 +1535,8 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                       </td>
                       <td className="px-3 py-3">
                         <div className="text-slate-800">{row.buyer_name || <span className="text-slate-400">—</span>}</div>
-                        {row.agent_name && <div className="text-xs text-slate-500">Agent: {row.agent_name}</div>}
                       </td>
+                      <td className="px-3 py-3 min-w-[10rem]">{renderSaleCell(row)}</td>
                       <td className="px-3 py-3">
                         <div className="text-slate-800">{row.developer_name || <span className="text-slate-400">—</span>}</div>
                         {row.project_name && <div className="text-xs text-slate-600">{row.project_name}</div>}
@@ -1426,6 +1763,138 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                     </div>
                     <p className="text-sm text-slate-800">{viewRow.ai_summary || "—"}</p>
                   </div>
+
+                  {saleReady && (
+                    <div className="rounded-lg border p-3 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-semibold uppercase tracking-wide text-slate-600 flex items-center gap-1">
+                          <Link2 className="h-3.5 w-3.5" />
+                          Agent sale (LR)
+                        </div>
+                        {matchingIds.has(viewRow.id) ? (
+                          <span className="inline-flex items-center gap-1 text-xs text-indigo-700">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Searching LR sales…
+                          </span>
+                        ) : (
+                          saleBadge(viewRow) ||
+                          (viewRow.sale_match_status ? (
+                            <span className="text-xs text-slate-500">
+                              {viewRow.sale_match_status === "no_buyer"
+                                ? "No buyer on file"
+                                : viewRow.sale_match_status === "error"
+                                  ? "Search failed"
+                                  : "No sale linked"}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-slate-400">Not checked yet</span>
+                          ))
+                        )}
+                      </div>
+
+                      {(viewRow.sale_match_status === "matched" || viewRow.sale_match_status === "possible") && (
+                        <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+                          {(
+                            [
+                              ["Agent", viewRow.lr_agent_name],
+                              ["LR Sales ID", viewRow.lr_sales_id ? `#${viewRow.lr_sales_id}` : null],
+                              ["LR client", viewRow.lr_client_name],
+                              ["Unit", viewRow.lr_unit],
+                              ["Developer", viewRow.lr_developer],
+                              ["Project", viewRow.lr_project],
+                              ["LR TCP", viewRow.lr_tcp !== null && viewRow.lr_tcp !== undefined ? formatPHP(viewRow.lr_tcp) : null],
+                              ["Reservation", viewRow.lr_reservation_date ? formatDate(viewRow.lr_reservation_date) : null],
+                            ] as Array<[string, string | null | undefined]>
+                          ).map(([label, value]) => (
+                            <div key={label} className="min-w-0">
+                              <dt className="text-xs text-slate-500">{label}</dt>
+                              <dd className="text-slate-900 font-medium break-words">{value || "—"}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                      )}
+
+                      {viewRow.sale_match_note && <p className="text-xs text-slate-500">{viewRow.sale_match_note}</p>}
+
+                      <div className="flex flex-wrap gap-2">
+                        {viewRow.sale_match_status === "possible" &&
+                          (() => {
+                            const best = (viewRow.sale_match_candidates || []).find(
+                              (c) => c.lr_sales_id === viewRow.lr_sales_id
+                            )
+                            return best ? (
+                              <Button
+                                size="sm"
+                                className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                                onClick={() => confirmSaleCandidate(viewRow, best)}
+                              >
+                                <UserCheck className="h-4 w-4 mr-1.5" />
+                                Confirm this sale
+                              </Button>
+                            ) : null
+                          })()}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => findSaleAgain(viewRow)}
+                          disabled={matchingIds.has(viewRow.id) || !viewRow.buyer_name || viewRow.status !== "completed"}
+                        >
+                          <Search className="h-4 w-4 mr-1.5" />
+                          Find sale again
+                        </Button>
+                        {(viewRow.sale_match_status === "matched" || viewRow.sale_match_status === "possible") && (
+                          <Button size="sm" variant="outline" onClick={() => rejectSaleLink(viewRow)}>
+                            <Link2Off className="h-4 w-4 mr-1.5" />
+                            Not this sale
+                          </Button>
+                        )}
+                      </div>
+
+                      {(viewRow.sale_match_candidates?.length || 0) > 0 && (
+                        <div>
+                          <div className="text-xs font-semibold text-slate-600 mb-1.5">LR sales found for this buyer</div>
+                          <div className="rounded-lg border divide-y">
+                            {viewRow.sale_match_candidates!.map((c) => {
+                              const linked =
+                                viewRow.sale_match_status === "matched" && c.lr_sales_id === viewRow.lr_sales_id
+                              return (
+                                <div key={c.lr_sales_id} className="flex items-start gap-3 px-3 py-2 text-xs">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-sm font-medium text-slate-800">
+                                      {c.agent_name || "—"} <span className="text-slate-400 font-normal">· LR #{c.lr_sales_id}</span>
+                                    </div>
+                                    <div className="text-slate-600">
+                                      {[c.client_name, c.developer, c.project, c.unit ? `Unit ${c.unit}` : null]
+                                        .filter(Boolean)
+                                        .join(" · ")}
+                                    </div>
+                                    <div className="text-slate-500">
+                                      TCP {formatPHP(c.tcp)} · Score {c.score} · {c.reasons.join(", ")}
+                                    </div>
+                                  </div>
+                                  {linked ? (
+                                    <span className="shrink-0 inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                      <CheckCircle2 className="h-3.5 w-3.5" />
+                                      Linked
+                                    </span>
+                                  ) : (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-7 px-2 shrink-0"
+                                      onClick={() => confirmSaleCandidate(viewRow, c)}
+                                    >
+                                      Use this sale
+                                    </Button>
+                                  )}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-sm">
                     {(
