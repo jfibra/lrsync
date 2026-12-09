@@ -60,7 +60,6 @@ import {
   Search,
   Sparkles,
   Trash2,
-  Users,
 } from "lucide-react"
 import { toast } from "sonner"
 
@@ -128,6 +127,15 @@ function formatPHP(amount: number | null | undefined): string {
     currency: "PHP",
     minimumFractionDigits: 2,
   }).format(Number(amount))
+}
+
+function getCollectorName(tx: CollectorTransaction): string {
+  return (
+    tx.deposited_by_name ||
+    tx.cheque_collected_by_name ||
+    tx.invoice_collected_by_name ||
+    "Unassigned Collector"
+  )
 }
 
 function formatDateTime(iso: string | null | undefined): string {
@@ -250,7 +258,7 @@ function AttachmentCountPills({ tx }: { tx: CollectorTransaction }) {
 }
 
 export function ChequeVerificationManager({ role }: ChequeVerificationManagerProps) {
-  const { profile } = useAuth()
+  const { profile, user } = useAuth()
   const searchParams = useSearchParams()
   const router = useRouter()
   const pathname = usePathname()
@@ -626,65 +634,66 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
     }
   }
 
-  // Group records by Collector & Date for Daily View
-  const dailyGroups = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        key: string
-        date: string
-        collectorName: string
-        area: string | null
-        items: CollectorTransaction[]
-        invoiceTotal: number
-        chequeTotal: number
-        depositedTotal: number
-      }
-    >()
+  // Daily View: one flat table with Collector / Uploader and Uploaded Date as columns
+  const [dailySort, setDailySort] = useState<{
+    field: "collector" | "uploaded" | "commission"
+    asc: boolean
+  } | null>(null)
 
-    for (const tx of records) {
-      const dateKey = tx.invoice_date || "Undated"
-      const collectorName =
-        tx.deposited_by_name ||
-        tx.cheque_collected_by_name ||
-        tx.invoice_collected_by_name ||
-        "Unassigned Collector"
-      const groupKey = `${dateKey}__${collectorName}`
+  const sortedDailyRecords = useMemo(() => {
+    if (!dailySort) return records
+    const dir = dailySort.asc ? 1 : -1
+    return [...records].sort((a, b) => {
+      if (dailySort.field === "collector") {
+        return getCollectorName(a).localeCompare(getCollectorName(b)) * dir
+      }
+      if (dailySort.field === "commission") {
+        return ((Number(a.commission_amount) || 0) - (Number(b.commission_amount) || 0)) * dir
+      }
+      return (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) * dir
+    })
+  }, [records, dailySort])
 
-      if (!map.has(groupKey)) {
-        map.set(groupKey, {
-          key: groupKey,
-          date: dateKey,
-          collectorName,
-          area: tx.assigned_area,
-          items: [],
-          invoiceTotal: 0,
-          chequeTotal: 0,
-          depositedTotal: 0,
-        })
-      }
-      const g = map.get(groupKey)!
-      g.items.push(tx)
-      g.invoiceTotal += Number(tx.commission_amount) || 0
-      g.chequeTotal += Number(tx.cheque_amount) || 0
-      if (tx.workflow_status === "deposited" || tx.workflow_status === "verified" || tx.workflow_status === "converted_to_sale") {
-        g.depositedTotal += Number(tx.deposit_amount ?? tx.cheque_amount) || 0
-      }
-    }
-    return Array.from(map.values())
-  }, [records])
+  const toggleDailySort = (field: "collector" | "uploaded" | "commission") => {
+    setDailySort((prev) =>
+      prev?.field === field ? { field, asc: !prev.asc } : { field, asc: field === "collector" }
+    )
+  }
+
+  const renderDailySortHeader = (field: "collector" | "uploaded" | "commission", label: string) => (
+    <button
+      type="button"
+      onClick={() => toggleDailySort(field)}
+      className="inline-flex items-center font-medium hover:text-slate-900"
+    >
+      {label}
+      {dailySort?.field !== field ? (
+        <ArrowUpDown className="h-3.5 w-3.5 ml-1 text-slate-400" />
+      ) : dailySort.asc ? (
+        <ArrowUp className="h-3.5 w-3.5 ml-1 text-blue-600" />
+      ) : (
+        <ArrowDown className="h-3.5 w-3.5 ml-1 text-blue-600" />
+      )}
+    </button>
+  )
 
   const dailySummaryTotals = useMemo(() => {
     let invoices = 0
     let cheques = 0
     let deposited = 0
-    for (const g of dailyGroups) {
-      invoices += g.invoiceTotal
-      cheques += g.chequeTotal
-      deposited += g.depositedTotal
+    for (const tx of records) {
+      invoices += Number(tx.commission_amount) || 0
+      cheques += Number(tx.cheque_amount) || 0
+      if (
+        tx.workflow_status === "deposited" ||
+        tx.workflow_status === "verified" ||
+        tx.workflow_status === "converted_to_sale"
+      ) {
+        deposited += Number(tx.deposit_amount ?? tx.cheque_amount) || 0
+      }
     }
     return { invoices, cheques, deposited, count: records.length }
-  }, [dailyGroups, records.length])
+  }, [records])
 
   const toggleSort = (field: SortField) => {
     if (sortField === field) {
@@ -1159,61 +1168,53 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
               </p>
             </div>
           ) : viewMode === "daily" ? (
-            /* DAILY VIEW: GROUPED BY COLLECTOR & DATE */
-            <div className="space-y-5">
-              {dailyGroups.map((group) => (
-                <div key={group.key} className="rounded-xl border border-slate-200 overflow-hidden">
-                  <div className="bg-[#001f3f] text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <Users className="h-4 w-4 text-sky-300" />
-                      <span className="font-bold text-sm">{group.collectorName}</span>
-                      <Badge className="bg-white/15 text-white hover:bg-white/15 text-[11px]">
-                        {group.date}
-                      </Badge>
-                      {group.area && (
-                        <span className="text-xs text-sky-200">{group.area}</span>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-3 text-xs">
-                      <span>Inv: <strong>{formatPHP(group.invoiceTotal)}</strong></span>
-                      <span>Chq: <strong>{formatPHP(group.chequeTotal)}</strong></span>
-                      <span className="text-emerald-300">
-                        Dep: <strong>{formatPHP(group.depositedTotal)}</strong>
-                      </span>
-                    </div>
-                  </div>
+            /* DAILY VIEW: SINGLE TABLE (Collector / Uploader & Uploaded Date as columns) */
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{renderDailySortHeader("collector", "Collector / Uploader")}</TableHead>
+                    <TableHead>{renderDailySortHeader("uploaded", "Uploaded Date")}</TableHead>
+                    <TableHead>Developer &amp; AI Remarks</TableHead>
+                    <TableHead>{renderDailySortHeader("commission", "Commission")}</TableHead>
+                    <TableHead>Voucher, Cheque &amp; Deposit</TableHead>
+                    <TableHead>Attachments</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {sortedDailyRecords.map((tx) => {
+                    const dup = isDuplicateRow(tx)
+                    return (
+                      <TableRow
+                        key={tx.id}
+                        className="cursor-pointer hover:bg-sky-50/50 align-top"
+                        onClick={() => setSelectedTx(tx)}
+                      >
+                        <TableCell className="whitespace-nowrap">
+                          <div className="text-sm font-semibold text-slate-900">{getCollectorName(tx)}</div>
+                          {tx.assigned_area && (
+                            <div className="text-[11px] text-slate-500">{tx.assigned_area}</div>
+                          )}
+                        </TableCell>
 
-                  <div className="divide-y divide-slate-100 bg-white">
-                    {group.items.map((tx) => {
-                      const dup = isDuplicateRow(tx)
-                      return (
-                        <div
-                          key={tx.id}
-                          onClick={() => setSelectedTx(tx)}
-                          className="p-3.5 hover:bg-sky-50/50 cursor-pointer flex flex-col lg:flex-row lg:items-center justify-between gap-3 transition-colors"
-                        >
-                          <div className="space-y-1.5 min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-bold text-sm text-slate-900">
-                                {tx.developer_name || "Draft — No Developer Linked"}
-                              </span>
-                              {tx.voucher_number ? (
-                                <Badge
-                                  variant="outline"
-                                  className="bg-emerald-50 text-emerald-800 border-emerald-300 text-[10px] font-semibold"
-                                >
-                                  Voucher #{tx.voucher_number}
-                                </Badge>
-                              ) : canManageVoucherNo ? (
-                                <Badge
-                                  variant="outline"
-                                  className="bg-slate-50 text-slate-500 border-dashed border-slate-300 text-[10px]"
-                                >
-                                  No Voucher #
-                                </Badge>
-                              ) : null}
-                              {getWorkflowBadge(tx.workflow_status)}
-                              {getChequeStatusBadge(tx.cheque_status)}
+                        <TableCell className="whitespace-nowrap">
+                          <div className="text-xs font-medium text-slate-800">{formatDateTime(tx.created_at)}</div>
+                          <div className="text-[11px] text-slate-500">Invoice: {tx.invoice_date || "—"}</div>
+                        </TableCell>
+
+                        <TableCell className="max-w-[320px]">
+                          <div className="font-semibold text-slate-900">
+                            {tx.developer_name || "Draft — No Developer Linked"}
+                          </div>
+                          {tx.invoice_remarks && (
+                            <div className="text-[11px] text-slate-500 line-clamp-2 italic mt-0.5">
+                              AI/Note: {tx.invoice_remarks}
+                            </div>
+                          )}
+                          {(tx.amount_discrepancy || dup.voucher || dup.cheque || dup.depositRef) && (
+                            <div className="flex flex-wrap gap-1 mt-1">
                               {tx.amount_discrepancy && (
                                 <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100 text-[10px]">
                                   <AlertTriangle className="h-3 w-3 mr-0.5" /> Discrepancy
@@ -1222,38 +1223,70 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
                               {(dup.voucher || dup.cheque || dup.depositRef) && (
                                 <Badge className="bg-red-100 text-red-800 hover:bg-red-100 text-[10px]">
                                   <AlertTriangle className="h-3 w-3 mr-0.5" /> Duplicate{" "}
-                                  {dup.voucher
-                                    ? "Voucher #"
-                                    : dup.cheque
-                                    ? "Cheque #"
-                                    : "Deposit Ref"}
+                                  {dup.voucher ? "Voucher #" : dup.cheque ? "Cheque #" : "Deposit Ref"}
                                 </Badge>
                               )}
                             </div>
+                          )}
+                        </TableCell>
 
-                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-                              <span>Comm: <strong className="text-slate-900">{formatPHP(tx.commission_amount)}</strong></span>
-                              {tx.cheque_number && (
-                                <span>Cheque: <strong className="text-slate-900">#{tx.cheque_number}</strong> ({formatPHP(tx.cheque_amount)})</span>
-                              )}
-                              {tx.deposit_bank && (
-                                <span>Deposit: <strong className="text-emerald-700">{tx.deposit_bank}</strong> {tx.deposit_reference_no ? `Ref #${tx.deposit_reference_no}` : ""}</span>
-                              )}
-                            </div>
+                        <TableCell className="whitespace-nowrap font-semibold text-slate-800">
+                          {formatPHP(tx.commission_amount)}
+                        </TableCell>
 
-                            {tx.invoice_remarks && (
-                              <div className="text-xs text-slate-500 line-clamp-1 italic">
-                                AI/Note: {tx.invoice_remarks}
+                        <TableCell>
+                          <div className="space-y-1 text-xs">
+                            {tx.voucher_number ? (
+                              <Badge
+                                variant="outline"
+                                className="bg-emerald-50 text-emerald-800 border-emerald-300 text-[10px] py-0 font-semibold"
+                              >
+                                Voucher #{tx.voucher_number}
+                              </Badge>
+                            ) : canManageVoucherNo ? (
+                              <div className="text-[10px] text-slate-400 italic">No Voucher #</div>
+                            ) : null}
+                            {tx.cheque_number || tx.cheque_amount ? (
+                              <div className="whitespace-nowrap">
+                                Cheque{" "}
+                                <span className="font-semibold text-slate-800">#{tx.cheque_number || "—"}</span>{" "}
+                                ({formatPHP(tx.cheque_amount)})
+                              </div>
+                            ) : (
+                              <div className="text-slate-400">No cheque</div>
+                            )}
+                            {tx.deposit_bank && (
+                              <div className="text-[11px] text-emerald-700">
+                                {tx.deposit_bank}
+                                {tx.deposit_reference_no ? ` · Ref #${tx.deposit_reference_no}` : ""}
                               </div>
                             )}
-
-                            <AttachmentCountPills tx={tx} />
                           </div>
+                        </TableCell>
 
-                          <div
-                            className="flex items-center gap-2 shrink-0"
-                            onClick={(e) => e.stopPropagation()}
-                          >
+                        <TableCell className="max-w-[220px]">
+                          <AttachmentCountPills tx={tx} />
+                        </TableCell>
+
+                        <TableCell>
+                          <div className="flex flex-col items-start gap-1">
+                            {getWorkflowBadge(tx.workflow_status)}
+                            {getChequeStatusBadge(tx.cheque_status)}
+                            {tx.sales_id && (
+                              <div onClick={(e) => e.stopPropagation()}>
+                                <Link
+                                  href={`/dashboard/${roleSlug}/sales`}
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 hover:underline"
+                                >
+                                  Sale Linked <ExternalLink className="h-3 w-3" />
+                                </Link>
+                              </div>
+                            )}
+                          </div>
+                        </TableCell>
+
+                        <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center justify-end gap-1.5">
                             <Button size="sm" variant="outline" onClick={() => setSelectedTx(tx)}>
                               <Eye className="h-3.5 w-3.5 mr-1" />
                               Review / Edit
@@ -1274,22 +1307,21 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
                             {isSuperAdmin && (
                               <Button
                                 size="sm"
-                                variant="outline"
-                                className="border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700"
+                                variant="ghost"
+                                className="text-red-600 hover:bg-red-50 hover:text-red-700 px-2"
                                 onClick={() => setDeleteTx(tx)}
                                 title="Delete record"
                               >
-                                <Trash2 className="h-3.5 w-3.5 mr-1" />
-                                Delete
+                                <Trash2 className="h-3.5 w-3.5" />
                               </Button>
                             )}
                           </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                </div>
-              ))}
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
             </div>
           ) : (
             /* QUEUE VIEW: PAGINATED TABLE */
