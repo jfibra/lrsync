@@ -54,6 +54,7 @@
     "date-fns": "latest",
     "dotenv": "^17.4.2",
     "embla-carousel-react": "^8.0.0",
+    "fflate": "^0.8.4",
     "formidable": "^3.5.4",
     "googleapis": "^155.0.0",
     "html2canvas": "latest",

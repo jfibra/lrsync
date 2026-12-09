@@ -33,6 +33,7 @@ import {
   Mail,
   MessageSquare,
   Sparkles,
+  ScanText,
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -202,6 +203,15 @@ export function DashboardHeader() {
         description: "Collector batches, AI upload & cheques",
         href: (slug) => `/dashboard/${slug}/cheque-verification`,
         icon: FileCheck2,
+        roles: ["super_admin", "admin", "secretary"],
+        group: "sales",
+      },
+      {
+        label: "Attachments Reader",
+        shortLabel: "Reader",
+        description: "Upload files & AI-read buyer, TCP, broker share",
+        href: (slug) => `/dashboard/${slug}/attachments-reader`,
+        icon: ScanText,
         roles: ["super_admin", "admin", "secretary"],
         group: "sales",
       },

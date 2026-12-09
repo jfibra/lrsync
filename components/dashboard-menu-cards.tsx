@@ -3,7 +3,7 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Users, Banknote, Building2, Calculator, ClipboardList, Eye, ShoppingCart, Contact, Receipt, ShieldCheck, Layers, FileCheck2 } from "lucide-react"
+import { Users, Banknote, Building2, Calculator, ClipboardList, Eye, ShoppingCart, Contact, Receipt, ShieldCheck, Layers, FileCheck2, ScanText } from "lucide-react"
 import Link from "next/link"
 import type { UserRole } from "@/types/auth"
 import { useAuth } from "@/contexts/auth-context"
@@ -41,6 +41,16 @@ export function DashboardMenuCards({ userRole }: DashboardMenuCardsProps) {
             bgColor: "bg-emerald-50/80 border-emerald-200",
             badge: "Accounting",
             badgeColor: "bg-emerald-100 text-emerald-800",
+          },
+          {
+            title: "Attachments Reader",
+            description: "Upload images, PDFs or ZIPs and let AI summarize buyer, TCP, amount and broker share",
+            icon: ScanText,
+            href: "/dashboard/super-admin/attachments-reader",
+            color: "from-indigo-500 to-sky-600",
+            bgColor: "bg-indigo-50/80 border-indigo-200",
+            badge: "AI",
+            badgeColor: "bg-indigo-100 text-indigo-800",
           },
           {
             title: "Purchases Records",
@@ -215,6 +225,16 @@ export function DashboardMenuCards({ userRole }: DashboardMenuCardsProps) {
             badgeColor: "bg-emerald-100 text-emerald-800",
           },
           {
+            title: "Attachments Reader",
+            description: "Upload images, PDFs or ZIPs and let AI summarize buyer, TCP, amount and broker share",
+            icon: ScanText,
+            href: "/dashboard/admin/attachments-reader",
+            color: "from-indigo-500 to-sky-600",
+            bgColor: "bg-indigo-50/80 border-indigo-200",
+            badge: "AI",
+            badgeColor: "bg-indigo-100 text-indigo-800",
+          },
+          {
             title: "Commission Generator",
             description: "Track sales and calculate commissions",
             icon: Calculator,
@@ -257,6 +277,16 @@ export function DashboardMenuCards({ userRole }: DashboardMenuCardsProps) {
             bgColor: "bg-emerald-50/80 border-emerald-200",
             badge: "Accounting",
             badgeColor: "bg-emerald-100 text-emerald-800",
+          },
+          {
+            title: "Attachments Reader",
+            description: "Upload images, PDFs or ZIPs and let AI summarize buyer, TCP, amount and broker share",
+            icon: ScanText,
+            href: "/dashboard/secretary/attachments-reader",
+            color: "from-indigo-500 to-sky-600",
+            bgColor: "bg-indigo-50/80 border-indigo-200",
+            badge: "AI",
+            badgeColor: "bg-indigo-100 text-indigo-800",
           },
           {
             title: "Purchases Records",
