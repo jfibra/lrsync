@@ -375,6 +375,15 @@ export function EditSalesModal({ open, onOpenChange, sale, onSaleUpdated }: Edit
     e.preventDefault()
     if (!sale) return
 
+    if (!bankName) {
+      alert("Please select a Bank.")
+      return
+    }
+    if (!bankAccountNo.trim()) {
+      alert("Please enter the Bank Account No.")
+      return
+    }
+
     setLoading(true)
     try {
       const tinId = sale.tin_id
@@ -661,21 +670,17 @@ export function EditSalesModal({ open, onOpenChange, sale, onSaleUpdated }: Edit
             </div>
           </div>
 
-          {/* Optional Bank & Deposit Information */}
+          {/* Bank & Deposit Information (bank + account required) */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 border-t pt-4">
             <div className="space-y-2">
               <Label htmlFor="edit_bank_name" className="text-sm font-medium text-[#001f3f]">
-                Bank (Optional)
+                Bank *
               </Label>
-              <Select
-                value={bankName || "__none__"}
-                onValueChange={(value) => setBankName(value === "__none__" ? "" : value)}
-              >
+              <Select value={bankName || ""} onValueChange={setBankName}>
                 <SelectTrigger id="edit_bank_name" className="bg-white text-[#001f3f] border-[#001f3f]">
                   <SelectValue placeholder="Select Philippine bank" />
                 </SelectTrigger>
                 <SelectContent className="bg-white max-h-64">
-                  <SelectItem value="__none__">— None —</SelectItem>
                   {PHILIPPINE_BANKS.map((bank) => (
                     <SelectItem key={bank} value={bank}>
                       {bank}
@@ -687,13 +692,14 @@ export function EditSalesModal({ open, onOpenChange, sale, onSaleUpdated }: Edit
 
             <div className="space-y-2">
               <Label htmlFor="edit_bank_account_no" className="text-sm font-medium text-[#001f3f]">
-                Bank Account No. (Optional)
+                Bank Account No. *
               </Label>
               <Input
                 id="edit_bank_account_no"
                 value={bankAccountNo}
                 onChange={(e) => setBankAccountNo(e.target.value)}
                 placeholder="Account number"
+                required
                 className="bg-white text-[#001f3f] border-[#001f3f]"
               />
             </div>
