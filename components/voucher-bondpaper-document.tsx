@@ -78,35 +78,92 @@ export function serializeVoucherAttachmentUrls(urls: string[]): string | null {
   return JSON.stringify(cleaned)
 }
 
+// JPEG at 2x keeps text crisp for printing while making the PDF ~5-10x smaller than PNG,
+// so the stored Slip PDF opens, downloads and prints much faster.
+const VOUCHER_PDF_JPEG_QUALITY = 0.85
+const MAX_ATTACHMENT_IMAGE_DIMENSION = 2200
+
+/** Resolve once every <img> inside `root` has loaded (or failed / timed out). */
+async function waitForImages(root: HTMLElement, timeoutMs = 10000): Promise<void> {
+  const imgs = Array.from(root.querySelectorAll("img"))
+  await Promise.all(
+    imgs.map((img) => {
+      if (img.complete) return Promise.resolve()
+      return new Promise<void>((resolve) => {
+        const done = () => resolve()
+        img.addEventListener("load", done, { once: true })
+        img.addEventListener("error", done, { once: true })
+        setTimeout(done, timeoutMs)
+      })
+    })
+  )
+}
+
 export async function generateVoucherBondpaperPdf(element: HTMLElement): Promise<{
   pdf: jsPDF
   blob: Blob
-  dataUri: string
 }> {
+  await waitForImages(element)
+
   const canvas = await html2canvas(element, {
     scale: 2,
     useCORS: true,
     allowTaint: true,
     backgroundColor: "#ffffff",
+    logging: false,
+    imageTimeout: 15000,
   })
 
-  const imgData = canvas.toDataURL("image/png")
+  const imgData = canvas.toDataURL("image/jpeg", VOUCHER_PDF_JPEG_QUALITY)
   const pdf = new jsPDF({
     orientation: "portrait",
     unit: "mm",
     format: "a4",
+    compress: true,
   })
 
   const pdfWidth = pdf.internal.pageSize.getWidth()
   const pdfHeight = pdf.internal.pageSize.getHeight()
 
   // Fit the entire bondpaper element onto 1 single A4 page
-  pdf.addImage(imgData, "PNG", 0, 0, pdfWidth, pdfHeight)
+  pdf.addImage(imgData, "JPEG", 0, 0, pdfWidth, pdfHeight, undefined, "FAST")
 
   const blob = pdf.output("blob")
-  const dataUri = pdf.output("datauristring")
 
-  return { pdf, blob, dataUri }
+  return { pdf, blob }
+}
+
+/**
+ * Convert a cropped image data URL (PNG from the cropper) into a downscaled JPEG blob.
+ * Photos of paper vouchers stored as PNG are several MB each; JPEG keeps them readable
+ * at a fraction of the size, which speeds up both the slip render and PDF generation.
+ */
+export async function imageDataUrlToJpegBlob(dataUrl: string, quality = 0.88): Promise<Blob> {
+  const img = new Image()
+  img.src = dataUrl
+  await img.decode()
+
+  const longest = Math.max(img.naturalWidth, img.naturalHeight) || 1
+  const ratio = Math.min(1, MAX_ATTACHMENT_IMAGE_DIMENSION / longest)
+  const width = Math.max(1, Math.round(img.naturalWidth * ratio))
+  const height = Math.max(1, Math.round(img.naturalHeight * ratio))
+
+  const canvas = document.createElement("canvas")
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext("2d")
+  if (!ctx) throw new Error("Unable to prepare image for upload.")
+  ctx.fillStyle = "#ffffff"
+  ctx.fillRect(0, 0, width, height)
+  ctx.drawImage(img, 0, 0, width, height)
+
+  return new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error("Failed to convert image to JPEG."))),
+      "image/jpeg",
+      quality
+    )
+  )
 }
 
 export async function downloadVoucherBondpaperPdf(

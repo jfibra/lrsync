@@ -36,6 +36,7 @@ import {
 import {
   VoucherBondpaperDocument,
   generateVoucherBondpaperPdf,
+  imageDataUrlToJpegBlob,
   openVoucherBondpaperPdfPreview,
   parseVoucherAttachmentUrls,
   serializeVoucherAttachmentUrls,
@@ -647,6 +648,18 @@ export function CreateCommissionVoucherModal({
     return res.blob()
   }
 
+  // Store crops as compact JPEGs (falls back to the original PNG if conversion fails)
+  const uploadCropImage = async (dataUrl: string, kind: "voucher" | "header", index: number) => {
+    try {
+      const jpegBlob = await imageDataUrlToJpegBlob(dataUrl)
+      return await uploadBlobToS3(jpegBlob, `${kind}-crop-${voucherNumber}-${index + 1}.jpg`, "image/jpeg")
+    } catch (err) {
+      console.warn("JPEG conversion failed, uploading original crop:", err)
+      const pngBlob = await dataUrlToBlob(dataUrl)
+      return uploadBlobToS3(pngBlob, `${kind}-crop-${voucherNumber}-${index + 1}.png`, "image/png")
+    }
+  }
+
   const handleSaveVoucher = async () => {
     if (!agentName.trim() || !developerName.trim()) {
       alert("Please search and select a sale/agent record first (or enter Developer and Salesperson).")
@@ -665,12 +678,7 @@ export function CreateCommissionVoucherModal({
         const item = voucherAttachments[i]
         if (!item?.dataUrl) continue
         if (item.dataUrl.startsWith("data:")) {
-          const vBlob = await dataUrlToBlob(item.dataUrl)
-          const uploaded = await uploadBlobToS3(
-            vBlob,
-            `voucher-crop-${voucherNumber}-${i + 1}.png`,
-            "image/png"
-          )
+          const uploaded = await uploadCropImage(item.dataUrl, "voucher", i)
           voucherImgUrls.push(uploaded)
         } else {
           voucherImgUrls.push(item.dataUrl)
@@ -682,12 +690,7 @@ export function CreateCommissionVoucherModal({
         const item = headerAttachments[i]
         if (!item?.dataUrl) continue
         if (item.dataUrl.startsWith("data:")) {
-          const hBlob = await dataUrlToBlob(item.dataUrl)
-          const uploaded = await uploadBlobToS3(
-            hBlob,
-            `header-crop-${voucherNumber}-${i + 1}.png`,
-            "image/png"
-          )
+          const uploaded = await uploadCropImage(item.dataUrl, "header", i)
           headerImgUrls.push(uploaded)
         } else {
           headerImgUrls.push(item.dataUrl)

@@ -55,6 +55,8 @@ import {
   type CommissionVoucherData,
 } from "@/components/voucher-bondpaper-document"
 
+const MAX_CACHED_PDFS = 25
+
 interface CommissionVouchersManagerProps {
   role: "super_admin" | "secretary"
 }
@@ -129,6 +131,17 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
   const [regeneratingPdfs, setRegeneratingPdfs] = useState(false)
   const [regenerateProgress, setRegenerateProgress] = useState("")
   const [offscreenVoucher, setOffscreenVoucher] = useState<CommissionVoucherData | null>(null)
+
+  // Stored Slip PDF viewer state (blob cache keeps View / Download / Print instant)
+  const pdfJobQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  const pdfInFlightRef = useRef<Map<string, Promise<string>>>(new Map())
+  const pdfBlobCacheRef = useRef<Map<string, Promise<string>>>(new Map())
+  const viewPdfFrameRef = useRef<HTMLIFrameElement | null>(null)
+  const [viewPdfSrc, setViewPdfSrc] = useState<string | null>(null)
+  const [viewPdfStatus, setViewPdfStatus] = useState<
+    "idle" | "loading" | "generating" | "ready" | "missing" | "error"
+  >("idle")
+  const [viewPdfError, setViewPdfError] = useState("")
 
   const roleSlug = role === "super_admin" ? "super-admin" : "secretary"
   const isReadOnly = role === "secretary"
@@ -947,22 +960,263 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
     }
   }
 
-  const handleDownloadBondpaperPdf = async (voucher: CommissionVoucherData) => {
-    await logVoucherAction(
-      "commission_voucher_pdf_downloaded",
-      `Opened/downloaded Bondpaper PDF for Commission Voucher #${voucher.voucher_number} (${voucher.agent_name || "Agent"})`,
-      {
-        voucher_id: voucher.id,
-        voucher_number: voucher.voucher_number,
-        agent_name: voucher.agent_name,
+  // ---------------------------------------------------------------------------
+  // Stored Slip PDF: generated once (on save/edit, or lazily on first View), then
+  // fetched once into a blob cache so View / Download / Print are instant.
+  // ---------------------------------------------------------------------------
+  const getPdfBlobUrl = (pdfUrl: string): Promise<string> => {
+    const cache = pdfBlobCacheRef.current
+    const existing = cache.get(pdfUrl)
+    if (existing) return existing
+
+    const job = fetch(pdfUrl)
+      .then((res) => {
+        if (!res.ok) throw new Error(`PDF fetch failed (${res.status})`)
+        return res.blob()
+      })
+      .then((blob) =>
+        URL.createObjectURL(
+          blob.type === "application/pdf" ? blob : new Blob([blob], { type: "application/pdf" })
+        )
+      )
+    job.catch(() => cache.delete(pdfUrl))
+    cache.set(pdfUrl, job)
+
+    if (cache.size > MAX_CACHED_PDFS) {
+      const oldestKey = cache.keys().next().value
+      if (oldestKey !== undefined && oldestKey !== pdfUrl) {
+        const oldestJob = cache.get(oldestKey)
+        cache.delete(oldestKey)
+        oldestJob?.then((u) => URL.revokeObjectURL(u)).catch(() => {})
       }
-    )
+    }
+    return job
+  }
+
+  const prefetchVoucherPdf = (v: CommissionVoucherData) => {
+    if (v.generated_pdf_url) getPdfBlobUrl(formatS3Url(v.generated_pdf_url)).catch(() => {})
+  }
+
+  useEffect(() => {
+    const cache = pdfBlobCacheRef.current
+    return () => {
+      cache.forEach((job) => job.then((u) => URL.revokeObjectURL(u)).catch(() => {}))
+      cache.clear()
+    }
+  }, [])
+
+  /**
+   * Render the voucher offscreen, capture it as a compact JPEG-based A4 PDF, upload to S3
+   * and save it as the voucher's generated_pdf_url. Jobs run one at a time (they share the
+   * offscreen render target) and concurrent requests for the same voucher are de-duplicated.
+   */
+  const regenerateVoucherPdf = (v: CommissionVoucherData): Promise<string> => {
+    if (!v.id) return Promise.reject(new Error("Voucher has no id"))
+    const voucherId = v.id
+    const inFlight = pdfInFlightRef.current.get(voucherId)
+    if (inFlight) return inFlight
+
+    const adminName = profile?.full_name || profile?.email || "Accounting"
+    const job = pdfJobQueueRef.current
+      .catch(() => {})
+      .then(async () => {
+        setOffscreenVoucher(v)
+        try {
+          // Let React paint the offscreen slip; generateVoucherBondpaperPdf waits for its images
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          await new Promise((resolve) => setTimeout(resolve, 50))
+
+          const el = document.getElementById("regenerate-voucher-bondpaper-hidden")
+          if (!el) throw new Error("PDF render target is not ready. Please try again.")
+
+          const { blob } = await generateVoucherBondpaperPdf(el)
+
+          const presignedRes = await fetch("/api/get-s3-upload-url", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fileName: `Commission_Voucher_${(v.voucher_number || voucherId).replace(/[^\w\-]+/g, "_")}.pdf`,
+              fileType: "application/pdf",
+              category: "voucher",
+              reportNumber: v.voucher_number || "voucher",
+              tinName: v.agent_name || adminName,
+              assignedArea: v.assigned_area || profile?.assigned_area || "Cebu",
+              userFullName: adminName,
+            }),
+          })
+          if (!presignedRes.ok) {
+            throw new Error(`Failed to get S3 upload URL for Voucher #${v.voucher_number}`)
+          }
+
+          const { uploadUrl, publicUrl } = await presignedRes.json()
+          const putRes = await fetch(uploadUrl, {
+            method: "PUT",
+            headers: { "Content-Type": "application/pdf" },
+            body: blob,
+          })
+          if (!putRes.ok) {
+            throw new Error(`S3 upload failed for Voucher #${v.voucher_number} (${putRes.status})`)
+          }
+
+          const newPdfUrl = formatS3Url(publicUrl)
+          const { error } = await supabase
+            .from("commission_vouchers")
+            .update({ generated_pdf_url: newPdfUrl, updated_at: new Date().toISOString() })
+            .eq("id", voucherId)
+          if (error) throw error
+
+          // Seed the blob cache with the bytes we just made so opening it is instant
+          pdfBlobCacheRef.current.set(newPdfUrl, Promise.resolve(URL.createObjectURL(blob)))
+          setVouchers((prev) =>
+            prev.map((x) => (x.id === voucherId ? { ...x, generated_pdf_url: newPdfUrl } : x))
+          )
+          return newPdfUrl
+        } finally {
+          setOffscreenVoucher(null)
+        }
+      })
+      .finally(() => {
+        pdfInFlightRef.current.delete(voucherId)
+      })
+
+    pdfInFlightRef.current.set(voucherId, job)
+    pdfJobQueueRef.current = job
+    return job
+  }
+
+  const viewPdfUrl = viewVoucher?.generated_pdf_url ? formatS3Url(viewVoucher.generated_pdf_url) : ""
+
+  // When a voucher is opened: show its stored PDF, or generate + save it once if missing
+  useEffect(() => {
+    if (!viewVoucher) {
+      setViewPdfSrc(null)
+      setViewPdfStatus("idle")
+      return
+    }
+    let cancelled = false
+    setViewPdfError("")
+    setViewPdfSrc(null)
+
+    if (viewPdfUrl) {
+      setViewPdfStatus("loading")
+      getPdfBlobUrl(viewPdfUrl)
+        .then((src) => {
+          if (cancelled) return
+          setViewPdfSrc(src)
+          setViewPdfStatus("ready")
+        })
+        .catch(() => {
+          // Blob fetch blocked (e.g. CORS): fall back to loading the S3 file directly
+          if (cancelled) return
+          setViewPdfSrc(viewPdfUrl)
+          setViewPdfStatus("ready")
+        })
+    } else if (isReadOnly) {
+      setViewPdfStatus("missing")
+    } else {
+      setViewPdfStatus("generating")
+      const target = viewVoucher
+      regenerateVoucherPdf(target)
+        .then((newUrl) => {
+          if (cancelled) return
+          setViewVoucher((prev) =>
+            prev && prev.id === target.id ? { ...prev, generated_pdf_url: newUrl } : prev
+          )
+        })
+        .catch((err) => {
+          if (cancelled) return
+          console.error("Error generating voucher PDF:", err)
+          setViewPdfStatus("error")
+          setViewPdfError(err?.message || "Failed to generate PDF.")
+        })
+    }
+
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewVoucher?.id, viewPdfUrl])
+
+  const voucherPdfFileName = (v: CommissionVoucherData) =>
+    `Commission-Voucher-${(v.voucher_number || "Slip").replace(/[^\w\-]+/g, "_")}.pdf`
+
+  const logPdfAccess = (v: CommissionVoucherData, verb: "Downloaded" | "Printed" | "Opened") => {
+    // Fire-and-forget so logging never delays the PDF
+    logVoucherAction(
+      "commission_voucher_pdf_downloaded",
+      `${verb} Bondpaper PDF for Commission Voucher #${v.voucher_number} (${v.agent_name || "Agent"})`,
+      { voucher_id: v.id, voucher_number: v.voucher_number, agent_name: v.agent_name }
+    ).catch(() => {})
+  }
+
+  const handleDownloadStoredPdf = async (v: CommissionVoucherData) => {
+    const url = formatS3Url(v.generated_pdf_url)
+    if (!url) return
+    logPdfAccess(v, "Downloaded")
+    try {
+      const src = await getPdfBlobUrl(url)
+      const a = document.createElement("a")
+      a.href = src
+      a.download = voucherPdfFileName(v)
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+    } catch {
+      window.open(url, "_blank", "noopener,noreferrer")
+    }
+  }
+
+  const handlePrintStoredPdf = (v: CommissionVoucherData) => {
+    const url = formatS3Url(v.generated_pdf_url)
+    if (!url) return
+    logPdfAccess(v, "Printed")
+    // The PDF is already loaded in the View iframe (same-origin blob), so print it directly
+    const frameWin = viewPdfFrameRef.current?.contentWindow
+    if (frameWin && viewPdfSrc?.startsWith("blob:")) {
+      try {
+        frameWin.focus()
+        frameWin.print()
+        return
+      } catch {
+        // fall through to opening it in a tab
+      }
+    }
+    window.open(viewPdfSrc || url, "_blank")
+  }
+
+  const handleRegenerateViewPdf = async () => {
+    if (!viewVoucher || isReadOnly || viewPdfStatus === "generating") return
+    const target = viewVoucher
+    setViewPdfSrc(null)
+    setViewPdfError("")
+    setViewPdfStatus("generating")
+    try {
+      const newUrl = await regenerateVoucherPdf(target)
+      logVoucherAction(
+        "commission_voucher_pdfs_regenerated",
+        `Regenerated Bondpaper PDF for Commission Voucher #${target.voucher_number}`,
+        { voucher_id: target.id, voucher_number: target.voucher_number }
+      ).catch(() => {})
+      setViewVoucher((prev) =>
+        prev && prev.id === target.id ? { ...prev, generated_pdf_url: newUrl } : prev
+      )
+    } catch (err: any) {
+      console.error("Error regenerating voucher PDF:", err)
+      setViewPdfStatus("error")
+      setViewPdfError(err?.message || "Failed to regenerate PDF.")
+    }
+  }
+
+  // Read-only fallback when a voucher has no stored PDF yet: build one on the fly from the preview
+  const handleDownloadBondpaperPdf = async (voucher: CommissionVoucherData) => {
     if (voucher.generated_pdf_url) {
+      logPdfAccess(voucher, "Opened")
       window.open(formatS3Url(voucher.generated_pdf_url), "_blank")
       return
     }
     const el = document.getElementById(`view-voucher-doc-${voucher.id}`)
     if (!el) return
+    logPdfAccess(voucher, "Downloaded")
     setDownloadingPdf(true)
     try {
       await downloadVoucherBondpaperPdf(el, voucher.voucher_number)
@@ -975,7 +1229,7 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
     if (isReadOnly || targets.length === 0 || regeneratingPdfs) return
     if (
       !confirm(
-        `Regenerate Bondpaper PDF for ${targets.length} voucher(s) using the updated Commission Slip layout (with watermark, readable dates, and fixed underlines)?`
+        `Regenerate Bondpaper PDF for ${targets.length} voucher(s) using the latest Commission Slip layout? (Regenerated PDFs are also much smaller, so they open and print faster.)`
       )
     ) {
       return
@@ -983,62 +1237,13 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
 
     setRegeneratingPdfs(true)
     let successCount = 0
-    const adminName = profile?.full_name || profile?.email || "Accounting"
 
     try {
       for (let i = 0; i < targets.length; i++) {
         const v = targets[i]
         if (!v.id) continue
         setRegenerateProgress(`Regenerating ${i + 1} of ${targets.length} (#${v.voucher_number})...`)
-        setOffscreenVoucher(v)
-
-        // Wait for DOM & images/SVG watermark to paint cleanly before html2canvas capture
-        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-        await new Promise((resolve) => setTimeout(resolve, 180))
-
-        const el = document.getElementById("regenerate-voucher-bondpaper-hidden")
-        if (!el) continue
-
-        const { blob } = await generateVoucherBondpaperPdf(el)
-
-        const presignedRes = await fetch("/api/get-s3-upload-url", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            fileName: `Commission_Voucher_${(v.voucher_number || v.id).replace(/[^\w\-]+/g, "_")}.pdf`,
-            fileType: "application/pdf",
-            category: "voucher",
-            reportNumber: v.voucher_number || "voucher",
-            tinName: v.agent_name || adminName,
-            assignedArea: v.assigned_area || profile?.assigned_area || "Cebu",
-            userFullName: adminName,
-          }),
-        })
-
-        if (!presignedRes.ok) {
-          throw new Error(`Failed to get S3 upload URL for Voucher #${v.voucher_number}`)
-        }
-
-        const { uploadUrl, publicUrl } = await presignedRes.json()
-        const putRes = await fetch(uploadUrl, {
-          method: "PUT",
-          headers: { "Content-Type": "application/pdf" },
-          body: blob,
-        })
-        if (!putRes.ok) {
-          throw new Error(`S3 upload failed for Voucher #${v.voucher_number} (${putRes.status})`)
-        }
-
-        const newPdfUrl = formatS3Url(publicUrl)
-        const { error } = await supabase
-          .from("commission_vouchers")
-          .update({
-            generated_pdf_url: newPdfUrl,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", v.id)
-
-        if (error) throw error
+        await regenerateVoucherPdf(v)
         successCount++
       }
 
@@ -1061,7 +1266,6 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
       )
       await fetchVouchers()
     } finally {
-      setOffscreenVoucher(null)
       setRegenerateProgress("")
       setRegeneratingPdfs(false)
     }
@@ -1600,6 +1804,8 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
                               size="sm"
                               variant="outline"
                               onClick={() => setViewVoucher(v)}
+                              onMouseEnter={() => prefetchVoucherPdf(v)}
+                              onFocus={() => prefetchVoucherPdf(v)}
                               className="h-7 text-xs border-[#001f3f] text-[#001f3f] bg-white"
                             >
                               <Eye className="w-3.5 h-3.5 mr-1" />
@@ -2052,34 +2258,128 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
         </Dialog>
       )}
 
-      {/* View Voucher Bondpaper Modal */}
+      {/* View Voucher Bondpaper Modal — shows the stored Slip PDF (generated once, cached) */}
       <Dialog open={Boolean(viewVoucher)} onOpenChange={(o) => !o && setViewVoucher(null)}>
         <DialogContent className="max-w-4xl max-h-[94vh] overflow-y-auto bg-white text-[#001f3f]">
           {viewVoucher && (
             <>
               <DialogHeader>
-                <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 pr-6">
                   <DialogTitle className="text-xl font-bold text-[#001f3f]">
                     Commission Voucher #{viewVoucher.voucher_number}
                   </DialogTitle>
-                  <Button
-                    size="sm"
-                    onClick={() => handleDownloadBondpaperPdf(viewVoucher)}
-                    disabled={downloadingPdf}
-                    className="bg-[#001f3f] hover:bg-[#001f3f]/90 text-white"
-                  >
-                    <Download className="w-4 h-4 mr-1.5" />
-                    {downloadingPdf ? "Generating PDF..." : "Open / Download Bondpaper PDF"}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {viewPdfUrl ? (
+                      <>
+                        <Button
+                          size="sm"
+                          onClick={() => handlePrintStoredPdf(viewVoucher)}
+                          disabled={viewPdfStatus !== "ready"}
+                          className="bg-[#001f3f] hover:bg-[#001f3f]/90 text-white"
+                        >
+                          <Printer className="w-4 h-4 mr-1.5" />
+                          Print
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handleDownloadStoredPdf(viewVoucher)}
+                          disabled={viewPdfStatus === "generating"}
+                          className="border-[#001f3f] text-[#001f3f] bg-white"
+                        >
+                          <Download className="w-4 h-4 mr-1.5" />
+                          Download
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          asChild
+                          className="border-slate-300 text-slate-700 bg-white"
+                        >
+                          <a
+                            href={viewPdfUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => logPdfAccess(viewVoucher, "Opened")}
+                          >
+                            <ExternalLink className="w-4 h-4 mr-1.5" />
+                            Open in New Tab
+                          </a>
+                        </Button>
+                        {!isReadOnly && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={handleRegenerateViewPdf}
+                            disabled={viewPdfStatus === "generating" || regeneratingPdfs}
+                            className="text-slate-600"
+                            title="Rebuild this voucher's PDF from the latest saved details"
+                          >
+                            <RefreshCw
+                              className={`w-4 h-4 mr-1.5 ${viewPdfStatus === "generating" ? "animate-spin" : ""}`}
+                            />
+                            Regenerate
+                          </Button>
+                        )}
+                      </>
+                    ) : isReadOnly ? (
+                      <Button
+                        size="sm"
+                        onClick={() => handleDownloadBondpaperPdf(viewVoucher)}
+                        disabled={downloadingPdf}
+                        className="bg-[#001f3f] hover:bg-[#001f3f]/90 text-white"
+                      >
+                        <Download className="w-4 h-4 mr-1.5" />
+                        {downloadingPdf ? "Generating PDF..." : "Download PDF"}
+                      </Button>
+                    ) : viewPdfStatus === "error" ? (
+                      <Button
+                        size="sm"
+                        onClick={handleRegenerateViewPdf}
+                        className="bg-[#001f3f] hover:bg-[#001f3f]/90 text-white"
+                      >
+                        <RefreshCw className="w-4 h-4 mr-1.5" />
+                        Retry PDF
+                      </Button>
+                    ) : null}
+                  </div>
                 </div>
               </DialogHeader>
 
-              <div className="bg-slate-200 p-4 rounded-xl overflow-x-auto border border-slate-300">
-                <VoucherBondpaperDocument
-                  voucher={viewVoucher}
-                  containerId={`view-voucher-doc-${viewVoucher.id}`}
+              {viewPdfUrl && viewPdfSrc ? (
+                <iframe
+                  ref={viewPdfFrameRef}
+                  src={`${viewPdfSrc}#view=FitH`}
+                  title={`Commission Voucher #${viewVoucher.voucher_number} PDF`}
+                  className="w-full h-[75vh] rounded-xl border border-slate-300 bg-slate-100"
                 />
-              </div>
+              ) : viewPdfStatus === "loading" ? (
+                <div className="h-[75vh] flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-100 text-sm text-slate-600">
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                  Loading PDF...
+                </div>
+              ) : (
+                <>
+                  {viewPdfStatus === "generating" && (
+                    <div className="flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-medium text-sky-800">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Generating and saving this voucher&apos;s PDF — it will open here in a moment.
+                    </div>
+                  )}
+                  {viewPdfStatus === "error" && (
+                    <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                      <AlertTriangle className="w-4 h-4" />
+                      {viewPdfError || "Failed to generate PDF."} Showing the live preview instead.
+                    </div>
+                  )}
+                  <div className="bg-slate-200 p-4 rounded-xl overflow-x-auto border border-slate-300">
+                    <VoucherBondpaperDocument
+                      voucher={viewVoucher}
+                      containerId={`view-voucher-doc-${viewVoucher.id}`}
+                    />
+                  </div>
+                </>
+              )}
 
               {viewVoucher.attachments && viewVoucher.attachments.length > 0 && (
                 <div className="rounded-lg border p-3 bg-slate-50 space-y-2">

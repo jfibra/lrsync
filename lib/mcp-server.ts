@@ -744,7 +744,23 @@ export async function executeMcpTool(
           throw new Error(`Table "${table}" is not allowed for MCP update_record.`)
         }
         if (!id) throw new Error("id is required")
-        const { data, error } = await supabase.from(table).update(args.patch).eq("id", id).select("*").single()
+        let patch = args.patch
+        if (table === "commission_vouchers" && patch && typeof patch === "object") {
+          // The Slip PDF is rendered in the browser; if an edit touches anything printed on it,
+          // clear the stale PDF so the app regenerates it the next time the voucher is viewed.
+          const NON_PDF_FIELDS = new Set([
+            "attachments",
+            "updated_at",
+            "is_deleted",
+            "deleted_at",
+            "generated_pdf_url",
+          ])
+          const touchesPdf = Object.keys(patch).some((k) => !NON_PDF_FIELDS.has(k))
+          if (touchesPdf && !("generated_pdf_url" in patch)) {
+            patch = { ...patch, generated_pdf_url: null }
+          }
+        }
+        const { data, error } = await supabase.from(table).update(patch).eq("id", id).select("*").single()
         if (error) throw error
         await logMcpAudit(auth, toolName, `Updated record ${id} in ${table}`, { table, id })
         return { content: [{ type: "text", text: JSON.stringify({ updated: data }, null, 2) }] }
