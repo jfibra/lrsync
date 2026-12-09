@@ -52,6 +52,7 @@ import {
   ArrowUpDown,
   Calendar,
   CalendarDays,
+  CalendarRange,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -135,6 +136,62 @@ function shiftDateIso(iso: string, deltaDays: number): string {
   const day = String(d.getDate()).padStart(2, "0")
   return `${y}-${m}-${day}`
 }
+
+type DailyDateMode = "day" | "range" | "all"
+type DateBasis = "invoice" | "uploaded"
+type RangePreset = "this_week" | "this_month" | "last_month" | "last_30" | "this_year"
+
+function isoFromDate(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, "0")
+  const day = String(d.getDate()).padStart(2, "0")
+  return `${y}-${m}-${day}`
+}
+
+/** Local midnight of a YYYY-MM-DD date, as an ISO timestamp (for created_at range filters). */
+function startOfLocalDayIso(iso: string): string {
+  const [y, m, d] = iso.split("-").map(Number)
+  return new Date(y, (m || 1) - 1, d || 1).toISOString()
+}
+
+function formatIsoDateLabel(iso: string): string {
+  if (!iso) return "—"
+  const [y, m, d] = iso.split("-").map(Number)
+  const date = new Date(y, (m || 1) - 1, d || 1)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric" })
+}
+
+function getRangePreset(preset: RangePreset): { from: string; to: string } {
+  const now = new Date()
+  const today = isoFromDate(now)
+  switch (preset) {
+    case "this_week": {
+      const mondayOffset = (now.getDay() + 6) % 7 // Monday-start week
+      return { from: shiftDateIso(today, -mondayOffset), to: today }
+    }
+    case "last_month": {
+      const first = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+      const last = new Date(now.getFullYear(), now.getMonth(), 0)
+      return { from: isoFromDate(first), to: isoFromDate(last) }
+    }
+    case "last_30":
+      return { from: shiftDateIso(today, -29), to: today }
+    case "this_year":
+      return { from: `${now.getFullYear()}-01-01`, to: today }
+    case "this_month":
+    default:
+      return { from: isoFromDate(new Date(now.getFullYear(), now.getMonth(), 1)), to: today }
+  }
+}
+
+const RANGE_PRESETS: Array<{ id: RangePreset; label: string }> = [
+  { id: "this_week", label: "This Week" },
+  { id: "this_month", label: "This Month" },
+  { id: "last_month", label: "Last Month" },
+  { id: "last_30", label: "Last 30 Days" },
+  { id: "this_year", label: "This Year" },
+]
 
 function formatPHP(amount: number | null | undefined): string {
   if (amount === null || amount === undefined || Number.isNaN(Number(amount))) return "—"
@@ -272,7 +329,10 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
 
   const [viewMode, setViewMode] = useState<ViewMode>("daily")
   const [selectedDay, setSelectedDay] = useState<string>(todayIso())
-  const [allDatesMode, setAllDatesMode] = useState<boolean>(false)
+  const [dateMode, setDateMode] = useState<DailyDateMode>("day")
+  const [rangeFrom, setRangeFrom] = useState<string>(() => getRangePreset("this_month").from)
+  const [rangeTo, setRangeTo] = useState<string>(() => todayIso())
+  const [dateBasis, setDateBasis] = useState<DateBasis>("invoice")
 
   const [records, setRecords] = useState<CollectorTransaction[]>([])
   const [totalCount, setTotalCount] = useState(0)
@@ -449,8 +509,18 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
           query = query.eq("workflow_status", activeTab)
         }
 
-        if (viewMode === "daily" && !allDatesMode && selectedDay) {
-          query = query.eq("invoice_date", selectedDay)
+        // Daily View date filter: a single day or a From–To range, by Invoice Date or Uploaded Date
+        if (viewMode === "daily" && dateMode !== "all") {
+          let from = dateMode === "day" ? selectedDay : rangeFrom
+          let to = dateMode === "day" ? selectedDay : rangeTo
+          if (from && to && from > to) [from, to] = [to, from]
+          if (dateBasis === "uploaded") {
+            if (from) query = query.gte("created_at", startOfLocalDayIso(from))
+            if (to) query = query.lt("created_at", startOfLocalDayIso(shiftDateIso(to, 1)))
+          } else {
+            if (from) query = query.gte("invoice_date", from)
+            if (to) query = query.lte("invoice_date", to)
+          }
         }
 
         if (collectorFilter !== "all") {
@@ -483,7 +553,9 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
           )
         }
 
-        if (viewMode === "daily") {
+        if (viewMode === "daily" && dateBasis === "uploaded") {
+          query = query.order("created_at", { ascending: false })
+        } else if (viewMode === "daily") {
           query = query.order("invoice_date", { ascending: false }).order("updated_at", { ascending: false })
         } else {
           query = query.order("updated_at", { ascending: false })
@@ -519,8 +591,11 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
     areaFilter,
     viewMode,
     activeTab,
-    allDatesMode,
+    dateMode,
     selectedDay,
+    rangeFrom,
+    rangeTo,
+    dateBasis,
     collectorFilter,
     dateFrom,
     dateTo,
@@ -693,7 +768,7 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
   // Start from page 1 whenever the view, day or status tab changes
   useEffect(() => {
     setPage(1)
-  }, [viewMode, selectedDay, allDatesMode, activeTab])
+  }, [viewMode, selectedDay, dateMode, rangeFrom, rangeTo, dateBasis, activeTab])
 
   const pageNumbers = useMemo(() => {
     const pages: Array<number | "gap"> = [1]
@@ -744,7 +819,13 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
       const pad = (n: number) => String(n).padStart(2, "0")
       const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`
       const scope =
-        viewMode === "daily" ? (allDatesMode ? "All_Dates" : selectedDay) : `Queue_${activeTab}`
+        viewMode === "daily"
+          ? dateMode === "all"
+            ? "All_Dates"
+            : dateMode === "range"
+              ? `${periodRange.from}_to_${periodRange.to}`
+              : selectedDay
+          : `Queue_${activeTab}`
       exportChequeVerification(
         sortedRecords,
         fileFormat,
@@ -760,7 +841,10 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
           format: fileFormat,
           count: sortedRecords.length,
           view_mode: viewMode,
-          day: viewMode === "daily" && !allDatesMode ? selectedDay : null,
+          date_mode: viewMode === "daily" ? dateMode : null,
+          date_basis: viewMode === "daily" ? dateBasis : null,
+          date_from: viewMode === "daily" && dateMode !== "all" ? periodRange.from : null,
+          date_to: viewMode === "daily" && dateMode !== "all" ? periodRange.to : null,
           tab: viewMode === "queue" ? activeTab : null,
           search: debouncedSearch || null,
           collector: collectorFilter,
@@ -779,23 +863,57 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
     }
   }
 
+  // Statistics for the selected day / date range (also respects search & other filters)
   const dailySummaryTotals = useMemo(() => {
     let invoices = 0
+    let invoiceCount = 0
     let cheques = 0
+    let chequeCount = 0
     let deposited = 0
+    let depositCount = 0
     for (const tx of records) {
-      invoices += Number(tx.commission_amount) || 0
-      cheques += Number(tx.cheque_amount) || 0
+      const comm = Number(tx.commission_amount) || 0
+      invoices += comm
+      if (comm > 0 || (tx.invoice_photo_urls?.length || 0) > 0) invoiceCount++
+
+      const chq = Number(tx.cheque_amount) || 0
+      cheques += chq
+      if (tx.cheque_number || chq > 0) chequeCount++
+
       if (
         tx.workflow_status === "deposited" ||
         tx.workflow_status === "verified" ||
         tx.workflow_status === "converted_to_sale"
       ) {
         deposited += Number(tx.deposit_amount ?? tx.cheque_amount) || 0
+        depositCount++
       }
     }
-    return { invoices, cheques, deposited, count: records.length }
+    return { invoices, invoiceCount, cheques, chequeCount, deposited, depositCount, count: records.length }
   }, [records])
+
+  // Normalized From/To for the active Daily View period
+  const periodRange = useMemo(() => {
+    if (dateMode === "day") return { from: selectedDay, to: selectedDay }
+    return rangeFrom <= rangeTo ? { from: rangeFrom, to: rangeTo } : { from: rangeTo, to: rangeFrom }
+  }, [dateMode, selectedDay, rangeFrom, rangeTo])
+
+  const periodLabel = useMemo(() => {
+    if (dateMode === "all") return "All dates"
+    if (dateMode === "day") return formatIsoDateLabel(selectedDay)
+    const [fy, fm, fd] = periodRange.from.split("-").map(Number)
+    const [ty, tm, td] = periodRange.to.split("-").map(Number)
+    const days = Math.round((new Date(ty, tm - 1, td).getTime() - new Date(fy, fm - 1, fd).getTime()) / 86400000) + 1
+    return `${formatIsoDateLabel(periodRange.from)} – ${formatIsoDateLabel(periodRange.to)} (${days} day${days === 1 ? "" : "s"})`
+  }, [dateMode, selectedDay, periodRange])
+
+  const activeRangePreset = useMemo(() => {
+    if (dateMode !== "range") return null
+    return RANGE_PRESETS.find((p) => {
+      const r = getRangePreset(p.id)
+      return r.from === rangeFrom && r.to === rangeTo
+    })?.id ?? null
+  }, [dateMode, rangeFrom, rangeTo])
 
   const clearFilters = () => {
     setSearchInput("")
@@ -957,90 +1075,176 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
         ))}
       </div>
 
-      {/* DAILY NAVIGATOR BAR (Daily View) */}
+      {/* DAILY NAVIGATOR BAR (Daily View): Day by Day / Date Range / All Dates + period statistics */}
       {viewMode === "daily" && (
         <Card className="border-sky-200 bg-sky-50/40">
-          <CardContent className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="bg-white"
-                onClick={() => {
-                  setAllDatesMode(false)
-                  setSelectedDay((d) => shiftDateIso(d, -1))
-                }}
-              >
-                <ChevronLeft className="h-4 w-4 mr-1" />
-                Prev Day
-              </Button>
-              <div className="flex items-center gap-1.5 bg-white border rounded-md px-2.5 py-1">
-                <Calendar className="h-4 w-4 text-sky-700" />
-                <input
-                  type="date"
-                  value={selectedDay}
-                  onChange={(e) => {
-                    setAllDatesMode(false)
-                    setSelectedDay(e.target.value)
-                  }}
-                  className="text-xs font-semibold text-[#001f3f] outline-none bg-transparent"
-                />
+          <CardContent className="p-4 space-y-4">
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-lg border bg-white p-1 shadow-sm">
+                  {(
+                    [
+                      { id: "day", label: "Day by Day", icon: Calendar },
+                      { id: "range", label: "Date Range", icon: CalendarRange },
+                      { id: "all", label: "All Dates", icon: CalendarDays },
+                    ] as const
+                  ).map((opt) => {
+                    const Icon = opt.icon
+                    const active = dateMode === opt.id
+                    return (
+                      <Button
+                        key={opt.id}
+                        type="button"
+                        size="sm"
+                        variant={active ? "default" : "ghost"}
+                        onClick={() => setDateMode(opt.id)}
+                        className={active ? "bg-[#001f3f] text-white" : "text-slate-700"}
+                      >
+                        <Icon className="h-4 w-4 mr-1.5" />
+                        {opt.label}
+                      </Button>
+                    )
+                  })}
+                </div>
+
+                {dateMode === "day" && (
+                  <>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="bg-white"
+                      onClick={() => setSelectedDay((d) => shiftDateIso(d, -1))}
+                    >
+                      <ChevronLeft className="h-4 w-4 mr-1" />
+                      Prev Day
+                    </Button>
+                    <div className="flex items-center gap-1.5 bg-white border rounded-md px-2.5 py-1">
+                      <Calendar className="h-4 w-4 text-sky-700" />
+                      <input
+                        type="date"
+                        value={selectedDay}
+                        onChange={(e) => e.target.value && setSelectedDay(e.target.value)}
+                        className="text-xs font-semibold text-[#001f3f] outline-none bg-transparent"
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="bg-white"
+                      onClick={() => setSelectedDay((d) => shiftDateIso(d, 1))}
+                    >
+                      Next Day
+                      <ChevronRight className="h-4 w-4 ml-1" />
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={selectedDay === todayIso() ? "default" : "outline"}
+                      className={selectedDay === todayIso() ? "bg-[#001f3f] text-white" : "bg-white"}
+                      onClick={() => setSelectedDay(todayIso())}
+                    >
+                      Today
+                    </Button>
+                  </>
+                )}
+
+                {dateMode === "range" && (
+                  <>
+                    <div className="flex items-center gap-1.5 bg-white border rounded-md px-2.5 py-1">
+                      <span className="text-[11px] font-medium text-slate-500">From</span>
+                      <input
+                        type="date"
+                        value={rangeFrom}
+                        max={rangeTo || undefined}
+                        onChange={(e) => e.target.value && setRangeFrom(e.target.value)}
+                        className="text-xs font-semibold text-[#001f3f] outline-none bg-transparent"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5 bg-white border rounded-md px-2.5 py-1">
+                      <span className="text-[11px] font-medium text-slate-500">To</span>
+                      <input
+                        type="date"
+                        value={rangeTo}
+                        min={rangeFrom || undefined}
+                        onChange={(e) => e.target.value && setRangeTo(e.target.value)}
+                        className="text-xs font-semibold text-[#001f3f] outline-none bg-transparent"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {RANGE_PRESETS.map((preset) => (
+                        <Button
+                          key={preset.id}
+                          type="button"
+                          size="sm"
+                          variant={activeRangePreset === preset.id ? "default" : "outline"}
+                          className={`h-8 text-xs ${
+                            activeRangePreset === preset.id ? "bg-[#001f3f] text-white" : "bg-white"
+                          }`}
+                          onClick={() => {
+                            const r = getRangePreset(preset.id)
+                            setRangeFrom(r.from)
+                            setRangeTo(r.to)
+                          }}
+                        >
+                          {preset.label}
+                        </Button>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="bg-white"
-                onClick={() => {
-                  setAllDatesMode(false)
-                  setSelectedDay((d) => shiftDateIso(d, 1))
-                }}
-              >
-                Next Day
-                <ChevronRight className="h-4 w-4 ml-1" />
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={!allDatesMode && selectedDay === todayIso() ? "default" : "outline"}
-                className={
-                  !allDatesMode && selectedDay === todayIso() ? "bg-[#001f3f] text-white" : "bg-white"
-                }
-                onClick={() => {
-                  setAllDatesMode(false)
-                  setSelectedDay(todayIso())
-                }}
-              >
-                Today
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={allDatesMode ? "default" : "outline"}
-                className={allDatesMode ? "bg-[#001f3f] text-white" : "bg-white"}
-                onClick={() => setAllDatesMode((v) => !v)}
-              >
-                All Dates
-              </Button>
+
+              {dateMode !== "all" && (
+                <div className="flex items-center gap-2 text-xs shrink-0">
+                  <span className="text-slate-500">Filter by</span>
+                  <Select value={dateBasis} onValueChange={(v) => setDateBasis(v as DateBasis)}>
+                    <SelectTrigger className="h-8 w-[150px] bg-white text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="invoice">Invoice Date</SelectItem>
+                      <SelectItem value="uploaded">Uploaded Date</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 text-xs">
-              <div>
-                <span className="text-slate-500">Invoices:</span>{" "}
-                <strong className="text-slate-900">{formatPHP(dailySummaryTotals.invoices)}</strong>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="rounded-lg border border-slate-200 bg-white px-4 py-3">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Invoices</div>
+                <div className="text-lg font-bold text-slate-900">{formatPHP(dailySummaryTotals.invoices)}</div>
+                <div className="text-[11px] text-slate-500">
+                  {dailySummaryTotals.invoiceCount} invoice{dailySummaryTotals.invoiceCount === 1 ? "" : "s"}
+                </div>
               </div>
-              <div>
-                <span className="text-slate-500">Cheques:</span>{" "}
-                <strong className="text-amber-800">{formatPHP(dailySummaryTotals.cheques)}</strong>
+              <div className="rounded-lg border border-amber-200 bg-white px-4 py-3">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-amber-700">Cheques</div>
+                <div className="text-lg font-bold text-amber-800">{formatPHP(dailySummaryTotals.cheques)}</div>
+                <div className="text-[11px] text-slate-500">
+                  {dailySummaryTotals.chequeCount} cheque{dailySummaryTotals.chequeCount === 1 ? "" : "s"}
+                </div>
               </div>
-              <div>
-                <span className="text-slate-500">Deposited:</span>{" "}
-                <strong className="text-emerald-700">{formatPHP(dailySummaryTotals.deposited)}</strong>
+              <div className="rounded-lg border border-emerald-200 bg-white px-4 py-3">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700">Deposited</div>
+                <div className="text-lg font-bold text-emerald-700">{formatPHP(dailySummaryTotals.deposited)}</div>
+                <div className="text-[11px] text-slate-500">
+                  {dailySummaryTotals.depositCount} deposit{dailySummaryTotals.depositCount === 1 ? "" : "s"}
+                </div>
               </div>
-              <Badge variant="outline" className="bg-white">
-                {dailySummaryTotals.count} batch record(s)
-              </Badge>
+              <div className="rounded-lg border border-sky-200 bg-white px-4 py-3">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-sky-700">Records</div>
+                <div className="text-lg font-bold text-[#001f3f]">
+                  {dailySummaryTotals.count} batch record{dailySummaryTotals.count === 1 ? "" : "s"}
+                </div>
+                <div className="text-[11px] text-slate-500 truncate" title={periodLabel}>
+                  {periodLabel}
+                  {dateMode !== "all" ? ` · by ${dateBasis === "uploaded" ? "uploaded" : "invoice"} date` : ""}
+                  {hasActiveFilters ? " · filtered" : ""}
+                </div>
+              </div>
             </div>
           </CardContent>
         </Card>
@@ -1271,9 +1475,11 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
               <FileCheck2 className="h-10 w-10 mx-auto text-slate-300 mb-2" />
               <p className="font-medium text-slate-700">No collector records found</p>
               <p className="text-xs text-slate-500 mt-1">
-                {viewMode === "daily" && !allDatesMode
-                  ? `No batches recorded for ${selectedDay}. Try another date or click "All Dates".`
-                  : "Try switching status tabs or clearing your active filters."}
+                {viewMode === "daily" && dateMode === "day"
+                  ? `No batches recorded for ${formatIsoDateLabel(selectedDay)}. Try another date, a Date Range, or "All Dates".`
+                  : viewMode === "daily" && dateMode === "range"
+                    ? `No batches recorded for ${periodLabel}. Try a wider range or clearing your filters.`
+                    : "Try switching status tabs or clearing your active filters."}
               </p>
             </div>
           ) : (
