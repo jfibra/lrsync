@@ -12,11 +12,13 @@ import {
   prepareReaderFile,
   readAttachmentWithAi,
   readingToColumns,
+  failedReadingColumns,
+  AttachmentReadError,
   uploadReaderFile,
   type ReaderFileKind,
   type ReaderSourceFile,
 } from "@/lib/attachment-reader"
-import type { AttachmentKeyField, AttachmentReading } from "@/app/api/analyze-attachment/route"
+import type { AttachmentKeyField, AttachmentReading } from "@/lib/attachment-reading"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -111,6 +113,7 @@ interface ReadingRow {
   uploaded_by_name: string | null
   uploaded_by_role: string | null
   created_at: string
+  updated_at: string
 }
 
 type SortKey = "newest" | "oldest" | "document_date" | "tcp" | "broker_share"
@@ -119,6 +122,9 @@ const TABLE = "sales_attachment_readings"
 const CONCURRENCY = 3
 const MAX_FILES_PER_UPLOAD = 300
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100]
+// A row still "processing" this long after its last update was interrupted (tab closed / refreshed
+// before the AI result was saved). The AI call itself is capped at ~60s on the server.
+const STALE_PROCESSING_MS = 2 * 60 * 1000
 
 const STATUS_LABEL: Record<QueueStatus, string> = {
   queued: "Waiting",
@@ -411,23 +417,29 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
 
         updateItem(job.key, { status: "reading" })
         try {
-          const { reading, model } = await readAttachmentWithAi({
+          const { reading, model, saved } = await readAttachmentWithAi({
+            recordId,
             fileName: file.name,
             fileKind: prepared.fileKind,
             pageCount: prepared.pageCount,
             images: prepared.aiImages,
             pdfText: prepared.pdfText,
           })
-          const { error: updateError } = await supabase
-            .from(TABLE)
-            .update(readingToColumns(reading, model))
-            .eq("id", recordId)
-          if (updateError) throw updateError
+          if (!saved) {
+            // Server could not store it: save from the browser instead
+            const { error: updateError } = await supabase
+              .from(TABLE)
+              .update(readingToColumns(reading, model))
+              .eq("id", recordId)
+            if (updateError) throw updateError
+          }
           updateItem(job.key, { status: "done", reading })
           ok = true
         } catch (aiErr: any) {
           const message = aiErr?.message || "AI reading failed"
-          await supabase.from(TABLE).update({ status: "failed", ai_error: message }).eq("id", recordId)
+          if (!(aiErr instanceof AttachmentReadError && aiErr.savedByServer)) {
+            await supabase.from(TABLE).update(failedReadingColumns(message)).eq("id", recordId).neq("status", "completed")
+          }
           updateItem(job.key, { status: "error", error: message, savedWithoutReading: true })
         }
       } catch (err: any) {
@@ -559,7 +571,8 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   const rereadCore = async (row: RereadTarget) => {
     try {
       const input = await buildAiInputFromStoredFile(row.file_url, row.file_kind, row.file_name)
-      const { reading, model } = await readAttachmentWithAi({
+      const { reading, model, saved } = await readAttachmentWithAi({
+        recordId: row.id,
         fileName: row.file_name,
         fileKind: row.file_kind,
         pageCount: input.pageCount,
@@ -567,15 +580,82 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
         pdfText: input.text,
       })
       const columns = readingToColumns(reading, model)
-      const { error } = await supabase.from(TABLE).update(columns).eq("id", row.id)
-      if (error) throw error
+      if (!saved) {
+        const { error } = await supabase.from(TABLE).update(columns).eq("id", row.id)
+        if (error) throw error
+      }
       setViewRow((current) => (current?.id === row.id ? ({ ...current, ...columns } as ReadingRow) : current))
     } catch (err: any) {
       const message = err?.message || "Re-read failed"
-      await supabase.from(TABLE).update({ status: "failed", ai_error: message }).eq("id", row.id)
+      if (!(err instanceof AttachmentReadError && err.savedByServer)) {
+        // A failed re-read keeps an existing good reading; only unread rows become "failed"
+        await supabase.from(TABLE).update(failedReadingColumns(message)).eq("id", row.id).neq("status", "completed")
+      }
       throw new Error(message)
     }
   }
+
+  /**
+   * Finishes rows left in "processing" by an interrupted upload (tab closed/refreshed before the
+   * AI result was saved). Each stuck row is claimed atomically so it is read once, by one tab.
+   */
+  const recoveringRef = useRef(false)
+  const [recoveringCount, setRecoveringCount] = useState(0)
+  const recoverStuckRows = async () => {
+    if (recoveringRef.current) return
+    recoveringRef.current = true
+    try {
+      const cutoff = new Date(Date.now() - STALE_PROCESSING_MS).toISOString()
+      const { data, error } = await supabase
+        .from(TABLE)
+        .select("id, file_url, file_kind, file_name")
+        .eq("is_deleted", false)
+        .eq("status", "processing")
+        .lt("updated_at", cutoff)
+        .order("created_at", { ascending: true })
+        .limit(100)
+      if (error || !data || data.length === 0) return
+      const stuck = data as RereadTarget[]
+      setRecoveringCount(stuck.length)
+      let next = 0
+      const worker = async () => {
+        while (next < stuck.length) {
+          const row = stuck[next++]
+          // Claim: only succeeds if nobody else touched the row since the cutoff (bumps updated_at)
+          const { data: claimed } = await supabase
+            .from(TABLE)
+            .update({ ai_error: null })
+            .eq("id", row.id)
+            .eq("status", "processing")
+            .lt("updated_at", cutoff)
+            .select("id")
+          if (claimed && claimed.length > 0) {
+            markRereading(row.id, true)
+            try {
+              await rereadCore(row)
+            } catch {
+              // stored as "failed" with the reason; user can Re-read
+            } finally {
+              markRereading(row.id, false)
+            }
+          }
+          setRecoveringCount((n) => Math.max(0, n - 1))
+          scheduleRefresh()
+        }
+      }
+      await Promise.all([worker(), worker()])
+    } finally {
+      recoveringRef.current = false
+      setRecoveringCount(0)
+    }
+  }
+  const recoverStuckRowsRef = useRef(recoverStuckRows)
+  recoverStuckRowsRef.current = recoverStuckRows
+
+  // Once per page load: finish any interrupted readings
+  useEffect(() => {
+    recoverStuckRowsRef.current()
+  }, [])
 
   const rereadRow = async (row: ReadingRow) => {
     markRereading(row.id, true)
@@ -739,6 +819,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
           onClick={() => {
             fetchRecords()
             fetchDocTypes()
+            recoverStuckRows()
           }}
           variant="outline"
           disabled={loading}
@@ -1135,10 +1216,17 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                         ) : null}
                       </td>
                       <td className="px-3 py-3">
-                        {rereading || row.status === "processing" ? (
+                        {rereading ||
+                        (row.status === "processing" &&
+                          Date.now() - new Date(row.updated_at || row.created_at).getTime() < STALE_PROCESSING_MS) ? (
                           <span className="inline-flex items-center gap-1.5 text-xs text-indigo-700">
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             Reading…
+                          </span>
+                        ) : row.status === "processing" ? (
+                          <span className="text-xs text-amber-700">
+                            <AlertCircle className="h-3.5 w-3.5 inline mr-1" />
+                            Reading was interrupted. {recoveringCount > 0 ? "Finishing now…" : "Click Re-read."}
                           </span>
                         ) : row.status === "failed" ? (
                           <span className="text-xs text-red-600">

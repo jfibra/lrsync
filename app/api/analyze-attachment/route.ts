@@ -1,11 +1,24 @@
-import { NextRequest, NextResponse } from "next/server"
-import { createClient } from "@supabase/supabase-js"
+import { NextRequest, NextResponse, after } from "next/server"
+import { createClient, type SupabaseClient } from "@supabase/supabase-js"
 import { z } from "zod"
 import { createServerClient } from "@/lib/supabase/server"
+import {
+  ATTACHMENT_READINGS_TABLE,
+  failedReadingColumns,
+  readingToColumns,
+  type AnalyzeAttachmentResponse,
+  type AttachmentKeyField,
+  type AttachmentReading,
+} from "@/lib/attachment-reading"
 
 // Attachments Reader: reads ONE uploaded attachment (image, or up to the first few
 // pages of a PDF rendered as JPEG + its text layer) with Perplexity Vision and
 // returns a structured summary (buyer, developer, TCP, amount, broker share, ...).
+//
+// When `recordId` is sent, the SERVER saves the result to sales_attachment_readings
+// (as the signed-in user, so RLS still applies). `after()` keeps the function alive
+// until that save is done, so a reading is stored exactly once even if the browser
+// tab is closed or refreshed while the AI is still working.
 
 export const maxDuration = 60
 
@@ -22,6 +35,7 @@ const BROKER_SHARE_LABEL = /broker(?:age)?\s*['’`]?\s*s?\s+share|share\s+of\s+
 const AI_TIMEOUT_MS = 45_000
 
 const requestSchema = z.object({
+  recordId: z.string().uuid().optional(),
   fileName: z.string().max(300).default("attachment"),
   fileKind: z.enum(["image", "pdf"]),
   pageCount: z.number().int().min(1).max(5000).default(1),
@@ -29,38 +43,7 @@ const requestSchema = z.object({
   pdfText: z.string().max(20_000).nullable().optional(),
 })
 
-export interface AttachmentKeyField {
-  label: string
-  value: string
-}
-
-export interface AttachmentReading {
-  document_type: string | null
-  buyer_name: string | null
-  developer_name: string | null
-  project_name: string | null
-  property_details: string | null
-  agent_name: string | null
-  tcp: number | null
-  amount: number | null
-  broker_share: number | null
-  broker_share_label: string | null
-  commission_rate: number | null
-  reference_number: string | null
-  document_date: string | null
-  tin: string | null
-  bank_name: string | null
-  summary: string | null
-  key_fields: AttachmentKeyField[]
-  reader_version: number
-}
-
-export interface AnalyzeAttachmentResponse {
-  ok: boolean
-  reading?: AttachmentReading
-  model?: string
-  error?: string
-}
+type ReadRequest = z.infer<typeof requestSchema>
 
 function toNumberOrNull(val: unknown): number | null {
   if (val === null || val === undefined || val === "") return null
@@ -110,10 +93,11 @@ function toKeyFields(val: unknown): AttachmentKeyField[] {
   return out
 }
 
-async function verifyAuthenticatedUser(request: NextRequest): Promise<boolean> {
+/** Returns a Supabase client acting as the signed-in user (RLS applies), or null if not signed in. */
+async function getUserClient(request: NextRequest): Promise<SupabaseClient | null> {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-  if (!supabaseUrl || !supabaseAnonKey) return false
+  if (!supabaseUrl || !supabaseAnonKey) return null
 
   const authHeader = request.headers.get("authorization") || ""
   if (authHeader.toLowerCase().startsWith("bearer ")) {
@@ -121,20 +105,21 @@ async function verifyAuthenticatedUser(request: NextRequest): Promise<boolean> {
     if (token) {
       const supabase = createClient(supabaseUrl, supabaseAnonKey, {
         auth: { autoRefreshToken: false, persistSession: false },
+        global: { headers: { Authorization: `Bearer ${token}` } },
       })
       const { data, error } = await supabase.auth.getUser(token)
-      if (!error && data?.user) return true
+      if (!error && data?.user) return supabase
     }
   }
 
   try {
     const serverSupabase = await createServerClient()
     const { data, error } = await serverSupabase.auth.getUser()
-    if (!error && data?.user) return true
+    if (!error && data?.user) return serverSupabase
   } catch {
     // ignore cookie fallback error
   }
-  return false
+  return null
 }
 
 function buildPrompt(fileName: string, fileKind: "image" | "pdf", pageCount: number, imageCount: number, pdfText: string | null) {
@@ -187,27 +172,13 @@ Field rules:
 - Read only what is visible. Use null for anything not on the document. Do not guess or invent values.`
 }
 
-export async function POST(request: NextRequest) {
+async function readWithAi(input: ReadRequest): Promise<AnalyzeAttachmentResponse> {
   try {
-    const isAuthed = await verifyAuthenticatedUser(request)
-    if (!isAuthed) {
-      return NextResponse.json({ ok: false, error: "Unauthorized" } satisfies AnalyzeAttachmentResponse, { status: 401 })
-    }
-
-    const rawBody = await request.json().catch(() => null)
-    const parsed = requestSchema.safeParse(rawBody)
-    if (!parsed.success) {
-      return NextResponse.json(
-        { ok: false, error: "Invalid request payload" } satisfies AnalyzeAttachmentResponse,
-        { status: 400 }
-      )
-    }
-
-    const { fileName, fileKind, pageCount, images, pdfText } = parsed.data
+    const { fileName, fileKind, pageCount, images, pdfText } = input
     const apiKey = (process.env.PERPLEXITY_API_KEY || "").trim()
     const model = (process.env.PERPLEXITY_VISION_MODEL || "sonar-pro").trim()
     if (!apiKey) {
-      return NextResponse.json({ ok: false, error: "AI key is not configured (PERPLEXITY_API_KEY)." } satisfies AnalyzeAttachmentResponse)
+      return { ok: false, error: "AI key is not configured (PERPLEXITY_API_KEY)." }
     }
 
     const prompt = buildPrompt(fileName, fileKind, pageCount, images.length, pdfText ?? null)
@@ -237,7 +208,7 @@ export async function POST(request: NextRequest) {
     if (!aiRes.ok) {
       const errText = await aiRes.text().catch(() => "")
       console.error("Perplexity Vision (attachment reader) error:", aiRes.status, errText.slice(0, 300))
-      return NextResponse.json({ ok: false, error: `AI request failed (HTTP ${aiRes.status}).` } satisfies AnalyzeAttachmentResponse)
+      return { ok: false, error: `AI request failed (HTTP ${aiRes.status}).` }
     }
 
     const completion = await aiRes.json().catch(() => null)
@@ -246,14 +217,14 @@ export async function POST(request: NextRequest) {
     const firstBrace = stripped.indexOf("{")
     const lastBrace = stripped.lastIndexOf("}")
     if (firstBrace === -1 || lastBrace <= firstBrace) {
-      return NextResponse.json({ ok: false, error: "AI did not return a readable result." } satisfies AnalyzeAttachmentResponse)
+      return { ok: false, error: "AI did not return a readable result." }
     }
 
     let extracted: Record<string, unknown>
     try {
       extracted = JSON.parse(stripped.slice(firstBrace, lastBrace + 1))
     } catch {
-      return NextResponse.json({ ok: false, error: "AI returned invalid JSON." } satisfies AnalyzeAttachmentResponse)
+      return { ok: false, error: "AI returned invalid JSON." }
     }
 
     const buyerName = toStringOrNull(extracted.buyer_name, 200)
@@ -298,13 +269,69 @@ export async function POST(request: NextRequest) {
       reader_version: READER_VERSION,
     }
 
-    return NextResponse.json({ ok: true, reading, model } satisfies AnalyzeAttachmentResponse)
+    return { ok: true, reading, model }
   } catch (error: any) {
     const timedOut = error?.name === "AbortError"
-    console.error("Analyze attachment route error:", timedOut ? "Timeout" : error)
-    return NextResponse.json({
+    console.error("Analyze attachment error:", timedOut ? "Timeout" : error)
+    return {
       ok: false,
       error: timedOut ? "AI reading timed out. Try Re-read." : "Unexpected error while reading the attachment.",
-    } satisfies AnalyzeAttachmentResponse)
+    }
+  }
+}
+
+/** Saves the result on the record. A failure never overwrites an already-completed reading. */
+async function saveResult(db: SupabaseClient, recordId: string, result: AnalyzeAttachmentResponse): Promise<boolean> {
+  try {
+    if (result.ok && result.reading) {
+      const { data, error } = await db
+        .from(ATTACHMENT_READINGS_TABLE)
+        .update(readingToColumns(result.reading, result.model ?? null))
+        .eq("id", recordId)
+        .select("id")
+      if (error) console.error("Attachment reading save failed:", error.message)
+      return !error && (data?.length ?? 0) > 0
+    }
+    const { error } = await db
+      .from(ATTACHMENT_READINGS_TABLE)
+      .update(failedReadingColumns(result.error || "AI reading failed"))
+      .eq("id", recordId)
+      .neq("status", "completed")
+    return !error
+  } catch (err) {
+    console.error("Attachment reading save error:", err)
+    return false
+  }
+}
+
+async function runReading(input: ReadRequest, db: SupabaseClient): Promise<AnalyzeAttachmentResponse> {
+  const result = await readWithAi(input)
+  if (input.recordId) result.saved = await saveResult(db, input.recordId, result)
+  return result
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const db = await getUserClient(request)
+    if (!db) {
+      return NextResponse.json({ ok: false, error: "Unauthorized" } satisfies AnalyzeAttachmentResponse, { status: 401 })
+    }
+
+    const rawBody = await request.json().catch(() => null)
+    const parsed = requestSchema.safeParse(rawBody)
+    if (!parsed.success) {
+      return NextResponse.json(
+        { ok: false, error: "Invalid request payload" } satisfies AnalyzeAttachmentResponse,
+        { status: 400 }
+      )
+    }
+
+    const job = runReading(parsed.data, db)
+    // Keep the function alive until the reading is saved, even if the browser disconnects.
+    after(() => job.then(() => undefined, () => undefined))
+    return NextResponse.json(await job)
+  } catch (error) {
+    console.error("Analyze attachment route error:", error)
+    return NextResponse.json({ ok: false, error: "Unexpected error while reading the attachment." } satisfies AnalyzeAttachmentResponse)
   }
 }

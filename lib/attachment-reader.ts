@@ -5,7 +5,9 @@ import { PDFDocument } from "pdf-lib"
 import { supabase } from "@/lib/supabase/client"
 import { compressImageFile, loadPdfJs } from "@/lib/image-compress"
 import { formatS3Url } from "@/utils/s3-url"
-import type { AnalyzeAttachmentResponse, AttachmentReading } from "@/app/api/analyze-attachment/route"
+import type { AnalyzeAttachmentResponse, AttachmentReading } from "@/lib/attachment-reading"
+
+export { readingToColumns, failedReadingColumns } from "@/lib/attachment-reading"
 
 // ---------------------------------------------------------------------------
 // Attachments Reader client helpers
@@ -380,14 +382,28 @@ export async function uploadReaderFile(prepared: PreparedReaderFile): Promise<st
   return formatS3Url(publicUrl)
 }
 
+export class AttachmentReadError extends Error {
+  /** true when the server already stored this failure on the record */
+  savedByServer: boolean
+  constructor(message: string, savedByServer: boolean) {
+    super(message)
+    this.savedByServer = savedByServer
+  }
+}
+
+/**
+ * Reads one attachment with AI. Pass `recordId` so the server saves the result itself
+ * (the reading is stored even if this tab closes mid-request).
+ */
 export async function readAttachmentWithAi(input: {
+  recordId?: string
   fileName: string
   fileKind: ReaderFileKind
   pageCount: number
   images: string[]
   pdfText: string | null
-}): Promise<{ reading: AttachmentReading; model: string | null }> {
-  if (input.images.length === 0) throw new Error("Nothing readable in this file")
+}): Promise<{ reading: AttachmentReading; model: string | null; saved: boolean }> {
+  if (input.images.length === 0) throw new AttachmentReadError("Nothing readable in this file", false)
   const {
     data: { session },
   } = await supabase.auth.getSession()
@@ -398,6 +414,7 @@ export async function readAttachmentWithAi(input: {
       ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
     },
     body: JSON.stringify({
+      recordId: input.recordId,
       fileName: input.fileName,
       fileKind: input.fileKind,
       pageCount: Math.max(1, input.pageCount),
@@ -407,35 +424,9 @@ export async function readAttachmentWithAi(input: {
   })
   const data = (await res.json().catch(() => null)) as AnalyzeAttachmentResponse | null
   if (!res.ok || !data?.ok || !data.reading) {
-    throw new Error(data?.error || `AI reading failed (HTTP ${res.status})`)
+    throw new AttachmentReadError(data?.error || `AI reading failed (HTTP ${res.status})`, Boolean(data?.saved))
   }
-  return { reading: data.reading, model: data.model || null }
-}
-
-/** Maps an AI reading onto the sales_attachment_readings columns. */
-export function readingToColumns(reading: AttachmentReading, model: string | null) {
-  return {
-    status: "completed" as const,
-    document_type: reading.document_type,
-    buyer_name: reading.buyer_name,
-    developer_name: reading.developer_name,
-    project_name: reading.project_name,
-    property_details: reading.property_details,
-    agent_name: reading.agent_name,
-    tcp: reading.tcp,
-    amount: reading.amount,
-    broker_share: reading.broker_share,
-    commission_rate: reading.commission_rate,
-    reference_number: reading.reference_number,
-    document_date: reading.document_date,
-    tin: reading.tin,
-    bank_name: reading.bank_name,
-    ai_summary: reading.summary,
-    ai_extracted: reading,
-    ai_model: model,
-    ai_error: null,
-    analyzed_at: new Date().toISOString(),
-  }
+  return { reading: data.reading, model: data.model || null, saved: Boolean(data.saved) }
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
