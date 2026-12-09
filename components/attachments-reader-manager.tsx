@@ -216,6 +216,8 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   const [rereadingIds, setRereadingIds] = useState<Set<string>>(new Set())
   const [deleteRow, setDeleteRow] = useState<ReadingRow | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; failed: number; total: number } | null>(null)
+  const bulkCancelRef = useRef(false)
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(sanitizeSearch(search)), 300)
@@ -226,11 +228,12 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
     setPage(1)
   }, [debouncedSearch, docTypeFilter, statusFilter, sortKey, pageSize])
 
-  const fetchRecords = useCallback(async () => {
-    const seq = ++fetchSeqRef.current
-    setLoading(true)
-    try {
-      let q = supabase.from(TABLE).select("*", { count: "exact" }).eq("is_deleted", false)
+  const buildFilteredQuery = useCallback(
+    (columns: string, withCount: boolean) => {
+      let q: any = supabase
+        .from(TABLE)
+        .select(columns, withCount ? { count: "exact" } : undefined)
+        .eq("is_deleted", false)
       if (debouncedSearch) {
         const s = `%${debouncedSearch}%`
         q = q.or(
@@ -254,6 +257,16 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
       }
       if (docTypeFilter !== "all") q = q.eq("document_type", docTypeFilter)
       if (statusFilter !== "all") q = q.eq("status", statusFilter)
+      return q
+    },
+    [debouncedSearch, docTypeFilter, statusFilter]
+  )
+
+  const fetchRecords = useCallback(async () => {
+    const seq = ++fetchSeqRef.current
+    setLoading(true)
+    try {
+      let q = buildFilteredQuery("*", true)
 
       if (sortKey === "oldest") q = q.order("created_at", { ascending: true })
       else if (sortKey === "document_date") q = q.order("document_date", { ascending: false, nullsFirst: false })
@@ -285,7 +298,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
     } finally {
       if (seq === fetchSeqRef.current) setLoading(false)
     }
-  }, [debouncedSearch, docTypeFilter, statusFilter, sortKey, page, pageSize])
+  }, [buildFilteredQuery, sortKey, page, pageSize])
 
   const fetchDocTypes = useCallback(async () => {
     const { data, error } = await supabase
@@ -518,21 +531,32 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
     0
   )
 
+  const isBusy = isProcessing || Boolean(bulkProgress)
   useEffect(() => {
-    if (!isProcessing) return
+    if (!isBusy) return
     const handler = (e: BeforeUnloadEvent) => {
       e.preventDefault()
       e.returnValue = ""
     }
     window.addEventListener("beforeunload", handler)
     return () => window.removeEventListener("beforeunload", handler)
-  }, [isProcessing])
+  }, [isBusy])
 
   const clearFinished = () => setQueue((prev) => prev.filter((q) => q.status !== "done" && q.status !== "error"))
 
   // ----- Row actions -----
-  const rereadRow = async (row: ReadingRow) => {
-    setRereadingIds((prev) => new Set(prev).add(row.id))
+  type RereadTarget = Pick<ReadingRow, "id" | "file_url" | "file_kind" | "file_name">
+
+  const markRereading = (id: string, on: boolean) =>
+    setRereadingIds((prev) => {
+      const next = new Set(prev)
+      if (on) next.add(id)
+      else next.delete(id)
+      return next
+    })
+
+  /** Re-reads one stored attachment with AI and saves the result. Throws (after marking the row failed) on error. */
+  const rereadCore = async (row: RereadTarget) => {
     try {
       const input = await buildAiInputFromStoredFile(row.file_url, row.file_kind, row.file_name)
       const { reading, model } = await readAttachmentWithAi({
@@ -545,20 +569,101 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
       const columns = readingToColumns(reading, model)
       const { error } = await supabase.from(TABLE).update(columns).eq("id", row.id)
       if (error) throw error
-      toast.success(`Re-read ${row.file_name}`)
       setViewRow((current) => (current?.id === row.id ? ({ ...current, ...columns } as ReadingRow) : current))
-      fetchRecords()
-      fetchDocTypes()
     } catch (err: any) {
       const message = err?.message || "Re-read failed"
       await supabase.from(TABLE).update({ status: "failed", ai_error: message }).eq("id", row.id)
-      toast.error(message)
-      fetchRecords()
+      throw new Error(message)
+    }
+  }
+
+  const rereadRow = async (row: ReadingRow) => {
+    markRereading(row.id, true)
+    try {
+      await rereadCore(row)
+      toast.success(`Re-read ${row.file_name}`)
+    } catch (err: any) {
+      toast.error(err?.message || "Re-read failed")
     } finally {
-      setRereadingIds((prev) => {
-        const next = new Set(prev)
-        next.delete(row.id)
-        return next
+      markRereading(row.id, false)
+      fetchRecords()
+      fetchDocTypes()
+    }
+  }
+
+  /** Re-reads every attachment matching the current search / filters (all pages). */
+  const rereadAllFiltered = async () => {
+    if (bulkProgress || totalCount === 0) return
+    const scope = hasFilters ? " matching the current filters" : ""
+    if (
+      !window.confirm(
+        `Re-read ${totalCount} attachment${totalCount === 1 ? "" : "s"}${scope} with AI?\n\nTheir current readings will be replaced. Keep this tab open until it finishes.`
+      )
+    ) {
+      return
+    }
+
+    const targets: RereadTarget[] = []
+    for (let from = 0; targets.length < 5000; from += 1000) {
+      const { data, error } = await buildFilteredQuery("id, file_url, file_kind, file_name", false)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true })
+        .range(from, from + 999)
+      if (error) {
+        toast.error(error.message || "Could not load attachments to re-read")
+        return
+      }
+      targets.push(...((data || []) as RereadTarget[]))
+      if (!data || data.length < 1000) break
+    }
+    if (targets.length === 0) return
+
+    bulkCancelRef.current = false
+    let next = 0
+    let done = 0
+    let failed = 0
+    setBulkProgress({ done, failed, total: targets.length })
+
+    const worker = async () => {
+      while (!bulkCancelRef.current && next < targets.length) {
+        const row = targets[next++]
+        markRereading(row.id, true)
+        try {
+          await rereadCore(row)
+          done++
+        } catch {
+          failed++
+        } finally {
+          markRereading(row.id, false)
+          setBulkProgress({ done, failed, total: targets.length })
+          scheduleRefresh()
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker))
+
+    const stopped = bulkCancelRef.current
+    setBulkProgress(null)
+    fetchRecords()
+    fetchDocTypes()
+    const processed = done + failed
+    if (failed === 0 && !stopped) toast.success(`Re-read all ${done} attachment(s).`)
+    else
+      toast.warning(
+        `${stopped ? "Stopped. " : ""}Re-read ${done} of ${targets.length}${failed ? `, ${failed} failed` : ""}${
+          stopped ? `, ${targets.length - processed} not started` : ""
+        }.`
+      )
+
+    const p = profileRef.current
+    if (p?.id) {
+      logNotification(supabase, {
+        action: "attachment_reader_bulk_reread",
+        user_uuid: p.id,
+        user_name: p.full_name || p.first_name || p.email || p.id,
+        user_email: p.email || user?.email || "",
+        description: `Attachments Reader: re-read ${done} of ${targets.length} attachment(s) with AI${failed ? ` (${failed} failed)` : ""}.`,
+        meta: JSON.stringify({ total: targets.length, done, failed, stopped }),
       })
     }
   }
@@ -881,10 +986,37 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
           </div>
         </div>
 
-        <div className="px-4 sm:px-5 py-2 text-sm text-slate-600 flex items-center gap-2">
-          {loading && records.length > 0 && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          {totalCount} attachment{totalCount === 1 ? "" : "s"}
-          {hasFilters ? " matching" : ""}
+        <div className="px-4 sm:px-5 py-2 text-sm text-slate-600 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {loading && records.length > 0 && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {totalCount} attachment{totalCount === 1 ? "" : "s"}
+            {hasFilters ? " matching" : ""}
+          </div>
+          {bulkProgress ? (
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-indigo-700 font-medium">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Re-reading {bulkProgress.done + bulkProgress.failed} of {bulkProgress.total}
+                {bulkProgress.failed > 0 ? ` · ${bulkProgress.failed} failed` : ""}
+              </span>
+              <Button size="sm" variant="outline" className="h-8" onClick={() => (bulkCancelRef.current = true)}>
+                <X className="h-4 w-4 mr-1" />
+                Stop
+              </Button>
+            </div>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 border-indigo-200 text-indigo-700 hover:bg-indigo-50"
+              onClick={rereadAllFiltered}
+              disabled={totalCount === 0 || tableMissing || isProcessing}
+              title="Read every attachment in this list again with the latest AI rules"
+            >
+              <Sparkles className="h-4 w-4 mr-1.5" />
+              Re-read {hasFilters ? "filtered" : "all"} ({totalCount})
+            </Button>
+          )}
         </div>
 
         <div className="overflow-x-auto">
@@ -1220,7 +1352,16 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                         ["Agent", viewRow.agent_name],
                         ["TCP", viewRow.tcp !== null ? formatPHP(viewRow.tcp) : null],
                         ["Amount", viewRow.amount !== null ? formatPHP(viewRow.amount) : null],
-                        ["Broker share", viewRow.broker_share !== null ? formatPHP(viewRow.broker_share) : null],
+                        [
+                          "Broker share",
+                          viewRow.broker_share !== null
+                            ? `${formatPHP(viewRow.broker_share)}${
+                                viewRow.ai_extracted?.broker_share_label
+                                  ? ` (from “${viewRow.ai_extracted.broker_share_label}”)`
+                                  : ""
+                              }`
+                            : null,
+                        ],
                         ["Commission rate", viewRow.commission_rate ? `${viewRow.commission_rate}%` : null],
                         ["TIN", viewRow.tin],
                         ["Bank", viewRow.bank_name],

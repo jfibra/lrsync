@@ -9,6 +9,16 @@ import { createServerClient } from "@/lib/supabase/server"
 
 export const maxDuration = 60
 
+// Bump when the extraction rules change, so older readings can be identified.
+const READER_VERSION = 2
+
+// Leuterio Realty & Brokerage's own TIN (printed as the PAYEE TIN on developer vouchers).
+// It is never the developer / payor TIN we want to record.
+const LEUTERIO_TIN_DIGITS = "180422431"
+
+// Broker share must be explicitly labeled on the document, e.g. "TCP: 2,685,789.55 (broker's share)".
+const BROKER_SHARE_LABEL = /broker(?:age)?\s*['’`]?\s*s?\s+share|share\s+of\s+(?:the\s+)?broker/i
+
 const AI_TIMEOUT_MS = 45_000
 
 const requestSchema = z.object({
@@ -34,6 +44,7 @@ export interface AttachmentReading {
   tcp: number | null
   amount: number | null
   broker_share: number | null
+  broker_share_label: string | null
   commission_rate: number | null
   reference_number: string | null
   document_date: string | null
@@ -41,6 +52,7 @@ export interface AttachmentReading {
   bank_name: string | null
   summary: string | null
   key_fields: AttachmentKeyField[]
+  reader_version: number
 }
 
 export interface AnalyzeAttachmentResponse {
@@ -146,6 +158,7 @@ Return ONLY valid JSON (no markdown fences, no commentary) with exactly this sha
   "tcp": 0,
   "amount": 0,
   "broker_share": 0,
+  "broker_share_label": "string | null",
   "commission_rate": 0,
   "reference_number": "string | null",
   "document_date": "YYYY-MM-DD | null",
@@ -156,18 +169,20 @@ Return ONLY valid JSON (no markdown fences, no commentary) with exactly this sha
 }
 
 Field rules:
-- buyer_name: the buyer / client / purchaser / payor individual. Never Leuterio Realty & Brokerage.
-- developer_name: the real estate developer / seller company (e.g. "Cebu Landmasters Inc."). Never Leuterio Realty & Brokerage.
-- project_name: the project / development name. property_details: tower, unit, floor, block, lot, phase, model or area.
-- agent_name: the sales agent / seller / broker agent named on the document, if any.
-- tcp: Total Contract Price (or Total Selling Price / List Price if TCP is not stated).
-- amount: the main money amount the document is about (amount paid / received, cheque or deposit amount, invoice or billing total, net commission payable). Use null if none.
-- broker_share: the broker's / brokerage's commission or share (Leuterio Realty share). commission_rate: that commission as a percent number (5 for 5%).
-- reference_number: the main document number (OR / AR / invoice / cheque / voucher / contract / reservation number).
-- document_date: the date printed on the document.
-- tin: the TIN printed on the document (developer or payor), digits and dashes only.
-- bank_name: the bank on a cheque / deposit slip / payment details, if any.
-- key_fields: up to 15 OTHER important facts not covered above (e.g. Reservation Fee, Downpayment, Monthly Amortization, Payment Terms, Discount, Net Selling Price, VAT, EWT, Cheque No., Account No., Mode of Payment, Due Date, Buyer Contact).
+- buyer_name: the buyer / client / purchaser. On developer check vouchers and commission releases, the person named after "fao" / "for account of" in the payment description is the BUYER (e.g. "1st partial release (25%) of 5% commission fao Gey Mark S. Cantal - RHT607" -> buyer "Gey Mark S. Cantal"). Never Leuterio Realty & Brokerage.
+- agent_name: ONLY a person explicitly labeled as sales agent / salesperson / seller / account executive / sales manager. Never repeat the buyer's name here; use null if no agent is labeled.
+- developer_name: the real estate developer / payor company (e.g. "PrimaryHomes Inc.", "Cebu Landmasters Inc."). Never Leuterio Realty & Brokerage.
+- project_name: the project / development name, only if printed. property_details: tower, unit, floor, block, lot, phase or model. On vouchers the code right after the buyer's name is the unit (e.g. "fao Edilberto B Calipes - ROPA2705A" -> "ROPA2705A").
+- tcp: the amount labeled TCP / Total Contract Price (or Total Selling Price / List Price if no TCP is stated).
+- amount: the main money amount the document is about (cheque / voucher amount, amount paid or received, deposit amount, invoice or billing total).
+- broker_share: ONLY an amount the document explicitly labels as "broker's share" / "broker share" / "brokerage share" (e.g. "TCP: 2,685,789.55 (broker's share)" -> 2685789.55). If no amount carries that label, broker_share MUST be null. Commission figures that are NOT labeled broker's share (a "Brokers Commission" expense debit, a commission release amount, a computed commission) are NOT broker_share: put them in key_fields instead.
+- broker_share_label: the exact words printed next to the broker_share amount (e.g. "TCP: 2,685,789.55 (broker's share)"); null when broker_share is null.
+- commission_rate: the stated commission percent as a number (e.g. "of 5% commission" -> 5).
+- reference_number: the main document number (CV / OR / AR / invoice / cheque / voucher / contract / reservation number).
+- document_date: the date printed on the document (e.g. CV Date / Check Date / OR Date).
+- tin: the developer's / payor's TIN, digits and dashes only. Leuterio Realty & Brokerage's own TIN (180-422-431-000, shown as the Payee TIN) is NOT this: use null if that is the only TIN.
+- bank_name: the bank on a cheque / deposit slip / "Cash in Bank - <bank>" line, if any.
+- key_fields: up to 15 OTHER important facts not covered above, using the document's own labels, e.g. Release (1st partial release 25%), Brokers Commission (debit), Withholding Tax, Input Tax / VAT, Sales Voucher Cert No., Reservation Fee, Downpayment, Monthly Amortization, Payment Terms, Discount, Net Selling Price, Cheque No., Account No., Mode of Payment, Due Date.
 - All money as plain numbers (no commas, no currency symbols). All dates as YYYY-MM-DD.
 - Read only what is visible. Use null for anything not on the document. Do not guess or invent values.`
 }
@@ -241,23 +256,46 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: false, error: "AI returned invalid JSON." } satisfies AnalyzeAttachmentResponse)
     }
 
+    const buyerName = toStringOrNull(extracted.buyer_name, 200)
+    let agentName = toStringOrNull(extracted.agent_name, 200)
+    if (agentName && buyerName && agentName.toLowerCase().replace(/\s+/g, " ") === buyerName.toLowerCase().replace(/\s+/g, " ")) {
+      agentName = null
+    }
+
+    let tin = toStringOrNull(extracted.tin, 40)
+    if (tin && tin.replace(/\D/g, "").startsWith(LEUTERIO_TIN_DIGITS)) tin = null
+
+    // Broker share only when the document itself labels an amount as broker's share.
+    let brokerShare = toNumberOrNull(extracted.broker_share)
+    let brokerShareLabel = toStringOrNull(extracted.broker_share_label, 300)
+    const pdfTextHasLabel = pdfText ? BROKER_SHARE_LABEL.test(pdfText) : null
+    if (
+      brokerShare !== null &&
+      (!brokerShareLabel || !BROKER_SHARE_LABEL.test(brokerShareLabel) || pdfTextHasLabel === false)
+    ) {
+      brokerShare = null
+    }
+    if (brokerShare === null) brokerShareLabel = null
+
     const reading: AttachmentReading = {
       document_type: toStringOrNull(extracted.document_type, 80),
-      buyer_name: toStringOrNull(extracted.buyer_name, 200),
+      buyer_name: buyerName,
       developer_name: toStringOrNull(extracted.developer_name, 200),
       project_name: toStringOrNull(extracted.project_name, 200),
       property_details: toStringOrNull(extracted.property_details, 300),
-      agent_name: toStringOrNull(extracted.agent_name, 200),
+      agent_name: agentName,
       tcp: toNumberOrNull(extracted.tcp),
       amount: toNumberOrNull(extracted.amount),
-      broker_share: toNumberOrNull(extracted.broker_share),
+      broker_share: brokerShare,
+      broker_share_label: brokerShareLabel,
       commission_rate: toRateOrNull(extracted.commission_rate),
       reference_number: toStringOrNull(extracted.reference_number, 120),
       document_date: toIsoDateOrNull(extracted.document_date),
-      tin: toStringOrNull(extracted.tin, 40),
+      tin,
       bank_name: toStringOrNull(extracted.bank_name, 120),
       summary: toStringOrNull(extracted.summary, 1200),
       key_fields: toKeyFields(extracted.key_fields),
+      reader_version: READER_VERSION,
     }
 
     return NextResponse.json({ ok: true, reading, model } satisfies AnalyzeAttachmentResponse)
