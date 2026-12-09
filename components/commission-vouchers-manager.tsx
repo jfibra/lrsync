@@ -57,6 +57,17 @@ import {
 
 const MAX_CACHED_PDFS = 25
 
+// Production went live with the compact JPEG-based Slip PDF at 2026-12-09 12:01:50 (PH).
+// PDFs saved before this are the old, multi-MB PNG-based files and should be regenerated.
+const COMPACT_PDF_FORMAT_SINCE_MS = Date.UTC(2026, 11, 9, 4, 1, 50)
+
+/** True when a voucher has no Slip PDF, or its PDF predates the compact format. */
+function needsPdfRegeneration(v: CommissionVoucherData): boolean {
+  if (!v.generated_pdf_url) return true
+  const match = v.generated_pdf_url.match(/_(\d{13})\.pdf$/i)
+  return !match || Number(match[1]) < COMPACT_PDF_FORMAT_SINCE_MS
+}
+
 interface CommissionVouchersManagerProps {
   role: "super_admin" | "secretary"
 }
@@ -640,6 +651,8 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
     }
   }
 
+  const outdatedPdfVouchers = useMemo(() => vouchers.filter(needsPdfRegeneration), [vouchers])
+
   const selectedVouchers = useMemo(
     () => vouchers.filter((v) => v.id && selectedIds.includes(v.id)),
     [vouchers, selectedIds]
@@ -1017,7 +1030,9 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
     if (inFlight) return inFlight
 
     const adminName = profile?.full_name || profile?.email || "Accounting"
-    const job = pdfJobQueueRef.current
+
+    // Only the render + capture step is serialized; uploading overlaps with the next capture
+    const capture = pdfJobQueueRef.current
       .catch(() => {})
       .then(async () => {
         setOffscreenVoucher(v)
@@ -1030,57 +1045,61 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
           if (!el) throw new Error("PDF render target is not ready. Please try again.")
 
           const { blob } = await generateVoucherBondpaperPdf(el)
-
-          const presignedRes = await fetch("/api/get-s3-upload-url", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              fileName: `Commission_Voucher_${(v.voucher_number || voucherId).replace(/[^\w\-]+/g, "_")}.pdf`,
-              fileType: "application/pdf",
-              category: "voucher",
-              reportNumber: v.voucher_number || "voucher",
-              tinName: v.agent_name || adminName,
-              assignedArea: v.assigned_area || profile?.assigned_area || "Cebu",
-              userFullName: adminName,
-            }),
-          })
-          if (!presignedRes.ok) {
-            throw new Error(`Failed to get S3 upload URL for Voucher #${v.voucher_number}`)
-          }
-
-          const { uploadUrl, publicUrl } = await presignedRes.json()
-          const putRes = await fetch(uploadUrl, {
-            method: "PUT",
-            headers: { "Content-Type": "application/pdf" },
-            body: blob,
-          })
-          if (!putRes.ok) {
-            throw new Error(`S3 upload failed for Voucher #${v.voucher_number} (${putRes.status})`)
-          }
-
-          const newPdfUrl = formatS3Url(publicUrl)
-          const { error } = await supabase
-            .from("commission_vouchers")
-            .update({ generated_pdf_url: newPdfUrl, updated_at: new Date().toISOString() })
-            .eq("id", voucherId)
-          if (error) throw error
-
-          // Seed the blob cache with the bytes we just made so opening it is instant
-          pdfBlobCacheRef.current.set(newPdfUrl, Promise.resolve(URL.createObjectURL(blob)))
-          setVouchers((prev) =>
-            prev.map((x) => (x.id === voucherId ? { ...x, generated_pdf_url: newPdfUrl } : x))
-          )
-          return newPdfUrl
+          return blob
         } finally {
           setOffscreenVoucher(null)
         }
+      })
+    pdfJobQueueRef.current = capture
+
+    const job = capture
+      .then(async (blob) => {
+        const presignedRes = await fetch("/api/get-s3-upload-url", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            fileName: `Commission_Voucher_${(v.voucher_number || voucherId).replace(/[^\w\-]+/g, "_")}.pdf`,
+            fileType: "application/pdf",
+            category: "voucher",
+            reportNumber: v.voucher_number || "voucher",
+            tinName: v.agent_name || adminName,
+            assignedArea: v.assigned_area || profile?.assigned_area || "Cebu",
+            userFullName: adminName,
+          }),
+        })
+        if (!presignedRes.ok) {
+          throw new Error(`Failed to get S3 upload URL for Voucher #${v.voucher_number}`)
+        }
+
+        const { uploadUrl, publicUrl } = await presignedRes.json()
+        const putRes = await fetch(uploadUrl, {
+          method: "PUT",
+          headers: { "Content-Type": "application/pdf" },
+          body: blob,
+        })
+        if (!putRes.ok) {
+          throw new Error(`S3 upload failed for Voucher #${v.voucher_number} (${putRes.status})`)
+        }
+
+        const newPdfUrl = formatS3Url(publicUrl)
+        const { error } = await supabase
+          .from("commission_vouchers")
+          .update({ generated_pdf_url: newPdfUrl, updated_at: new Date().toISOString() })
+          .eq("id", voucherId)
+        if (error) throw error
+
+        // Seed the blob cache with the bytes we just made so opening it is instant
+        pdfBlobCacheRef.current.set(newPdfUrl, Promise.resolve(URL.createObjectURL(blob)))
+        setVouchers((prev) =>
+          prev.map((x) => (x.id === voucherId ? { ...x, generated_pdf_url: newPdfUrl } : x))
+        )
+        return newPdfUrl
       })
       .finally(() => {
         pdfInFlightRef.current.delete(voucherId)
       })
 
     pdfInFlightRef.current.set(voucherId, job)
-    pdfJobQueueRef.current = job
     return job
   }
 
@@ -1225,51 +1244,81 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
     }
   }
 
-  const handleRegeneratePdfs = async (targets: CommissionVoucherData[]) => {
-    if (isReadOnly || targets.length === 0 || regeneratingPdfs) return
-    if (
-      !confirm(
-        `Regenerate Bondpaper PDF for ${targets.length} voucher(s) using the latest Commission Slip layout? (Regenerated PDFs are also much smaller, so they open and print faster.)`
-      )
-    ) {
-      return
-    }
+  const handleRegeneratePdfs = async (
+    targets: CommissionVoucherData[],
+    mode: "selected" | "remaining" = "selected"
+  ) => {
+    const queue = targets.filter((v) => Boolean(v.id))
+    if (isReadOnly || queue.length === 0 || regeneratingPdfs) return
+    const prompt =
+      mode === "remaining"
+        ? `Regenerate the ${queue.length} voucher PDF(s) that are missing or still in the old, large format?\n\nIf this gets interrupted, just click the button again — it continues with whatever is left.`
+        : `Regenerate Bondpaper PDF for ${queue.length} voucher(s) using the latest Commission Slip layout? (Regenerated PDFs are also much smaller, so they open and print faster.)`
+    if (!confirm(prompt)) return
 
     setRegeneratingPdfs(true)
+    let done = 0
     let successCount = 0
+    const failed: string[] = []
+    let next = 0
+    setRegenerateProgress(`Regenerating 0 of ${queue.length}...`)
+
+    // 3 workers: captures run one at a time, uploads/saves overlap with the next capture
+    const worker = async () => {
+      while (next < queue.length) {
+        const v = queue[next++]
+        try {
+          await regenerateVoucherPdf(v)
+          successCount++
+        } catch (err) {
+          console.error(`Error regenerating PDF for voucher #${v.voucher_number}:`, err)
+          failed.push(v.voucher_number || String(v.id))
+        } finally {
+          done++
+          setRegenerateProgress(`Regenerating ${done} of ${queue.length}...`)
+        }
+      }
+    }
 
     try {
-      for (let i = 0; i < targets.length; i++) {
-        const v = targets[i]
-        if (!v.id) continue
-        setRegenerateProgress(`Regenerating ${i + 1} of ${targets.length} (#${v.voucher_number})...`)
-        await regenerateVoucherPdf(v)
-        successCount++
-      }
+      await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker))
 
       await logVoucherAction(
         "commission_voucher_pdfs_regenerated",
-        `Regenerated Bondpaper PDF for ${successCount} of ${targets.length} Commission Voucher(s)`,
+        `Regenerated Bondpaper PDF for ${successCount} of ${queue.length} Commission Voucher(s)`,
         {
           regenerated_count: successCount,
-          target_count: targets.length,
-          voucher_numbers: targets.slice(0, 20).map((v) => v.voucher_number).filter(Boolean),
+          target_count: queue.length,
+          mode,
+          failed_voucher_numbers: failed.slice(0, 50),
+          voucher_numbers: queue.slice(0, 20).map((v) => v.voucher_number).filter(Boolean),
         }
-      )
+      ).catch(() => {})
 
       await fetchVouchers()
-      alert(`Successfully regenerated ${successCount} of ${targets.length} voucher PDF(s)!`)
-    } catch (err: any) {
-      console.error("Error regenerating voucher PDFs:", err)
       alert(
-        `Regenerated ${successCount} voucher(s), then encountered an error: ${err?.message || "Failed"}`
+        failed.length === 0
+          ? `Successfully regenerated ${successCount} of ${queue.length} voucher PDF(s)!`
+          : `Regenerated ${successCount} of ${queue.length} voucher PDF(s). ${failed.length} failed (${failed
+              .slice(0, 10)
+              .join(", ")}${failed.length > 10 ? ", ..." : ""}) — click Regenerate Remaining again to retry them.`
       )
-      await fetchVouchers()
     } finally {
       setRegenerateProgress("")
       setRegeneratingPdfs(false)
     }
   }
+
+  // Warn before closing / reloading the tab while a batch regeneration is running
+  useEffect(() => {
+    if (!regeneratingPdfs) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ""
+    }
+    window.addEventListener("beforeunload", onBeforeUnload)
+    return () => window.removeEventListener("beforeunload", onBeforeUnload)
+  }, [regeneratingPdfs])
 
   const getRoleBadge = (recipientRole?: string) => {
     if (recipientRole === "team_leader") {
@@ -1321,13 +1370,17 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
             <Button
               type="button"
               variant="outline"
-              onClick={() => handleRegeneratePdfs(vouchers)}
-              disabled={regeneratingPdfs || vouchers.length === 0}
+              onClick={() => handleRegeneratePdfs(outdatedPdfVouchers, "remaining")}
+              disabled={regeneratingPdfs || loading || outdatedPdfVouchers.length === 0}
               className="border-sky-600 text-sky-800 hover:bg-sky-50 bg-white font-semibold"
-              title="Regenerate all saved voucher PDFs using the latest Commission Slip layout"
+              title="Regenerate only the voucher PDFs that are missing or still in the old, large format (safe to resume if interrupted)"
             >
               <RefreshCw className={`w-4 h-4 mr-2 ${regeneratingPdfs ? "animate-spin" : ""}`} />
-              {regeneratingPdfs ? regenerateProgress || "Regenerating..." : "Regenerate All PDFs"}
+              {regeneratingPdfs
+                ? regenerateProgress || "Regenerating..."
+                : outdatedPdfVouchers.length > 0
+                  ? `Regenerate Remaining PDFs (${outdatedPdfVouchers.length})`
+                  : "All PDFs Up to Date"}
             </Button>
             <Button
               onClick={() => setCreateModalOpen(true)}
