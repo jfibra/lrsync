@@ -23,6 +23,7 @@ import {
   Mail,
   History,
   Paperclip,
+  Pencil,
 } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -37,6 +38,7 @@ import { downloadAttachmentsAsZip } from "@/utils/download-attachments"
 import { logNotification } from "@/utils/logNotification"
 import { YearSelect, MonthMultiSelect } from "@/components/date-period-filter"
 import { DataTablePagination } from "@/components/data-table-pagination"
+import { EditCommissionReleaseModal } from "@/components/edit-commission-release-modal"
 
 export interface PotFileItem {
   id: string
@@ -126,6 +128,12 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
   const [pageSize, setPageSize] = useState(15)
   const [selectedRelease, setSelectedRelease] = useState<CommissionReleaseRecord | null>(null)
   const [emailModalRelease, setEmailModalRelease] = useState<CommissionReleaseRecord | null>(null)
+  const [editRelease, setEditRelease] = useState<CommissionReleaseRecord | null>(null)
+
+  const handleReleaseEdited = (updated: CommissionReleaseRecord) => {
+    setReleases((prev) => prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)))
+    setSelectedRelease((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev))
+  }
   const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null)
   const [uploadingPot, setUploadingPot] = useState(false)
   const potInputRef = useRef<HTMLInputElement | null>(null)
@@ -844,6 +852,20 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                               )}
                             </Button>
                           )}
+                          {!isReadOnly && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setEditRelease(r)
+                              }}
+                              className="h-7 text-xs border-slate-300 text-slate-700 bg-white"
+                            >
+                              <Pencil className="w-3.5 h-3.5 mr-1" />
+                              Edit
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="outline"
@@ -967,6 +989,18 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                   >
                     <Mail className="w-3.5 h-3.5 mr-1.5" />
                     Send to Team ({selectedRelease.email_history?.length || 0})
+                  </Button>
+                )}
+                {!isReadOnly && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setEditRelease(selectedRelease)}
+                    className="ml-2 h-8 text-xs border-slate-300 text-slate-700 bg-white hover:bg-slate-100 font-semibold"
+                  >
+                    <Pencil className="w-3.5 h-3.5 mr-1.5" />
+                    Edit Release
                   </Button>
                 )}
               </div>
@@ -1258,6 +1292,16 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
               prev && prev.id === releaseId ? { ...prev, email_history: updatedHistory } : prev
             )
           }}
+        />
+      )}
+
+      {/* Edit Release (title, team, team leader + email, area, remarks) */}
+      {!isReadOnly && (
+        <EditCommissionReleaseModal
+          release={editRelease}
+          areaOptions={availableAreas}
+          onClose={() => setEditRelease(null)}
+          onSaved={handleReleaseEdited}
         />
       )}
     </div>
