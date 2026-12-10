@@ -3,7 +3,7 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Users, Banknote, Building2, Calculator, ClipboardList, Eye, ShoppingCart, Contact, Receipt, ShieldCheck, Layers, FileCheck2, ScanText } from "lucide-react"
+import { Users, Banknote, Building2, Calculator, ClipboardList, Eye, ShoppingCart, Contact, Receipt, ShieldCheck, Layers, FileCheck2, ScanText, Inbox, Send } from "lucide-react"
 import Link from "next/link"
 import type { UserRole } from "@/types/auth"
 import { useAuth } from "@/contexts/auth-context"
@@ -51,6 +51,26 @@ export function DashboardMenuCards({ userRole }: DashboardMenuCardsProps) {
             bgColor: "bg-indigo-50/80 border-indigo-200",
             badge: "AI",
             badgeColor: "bg-indigo-100 text-indigo-800",
+          },
+          {
+            title: "Old Received",
+            description: "Upload past developer vouchers, deposit slips, BIR 2307 and ORs for AI to read and record",
+            icon: Inbox,
+            href: "/dashboard/super-admin/old-received",
+            color: "from-violet-500 to-indigo-600",
+            bgColor: "bg-violet-50/80 border-violet-200",
+            badge: "AI",
+            badgeColor: "bg-violet-100 text-violet-800",
+          },
+          {
+            title: "Old Releases",
+            description: "Upload past commission slips and release deposit slips for AI to read and record",
+            icon: Send,
+            href: "/dashboard/super-admin/old-releases",
+            color: "from-fuchsia-500 to-violet-600",
+            bgColor: "bg-fuchsia-50/80 border-fuchsia-200",
+            badge: "AI",
+            badgeColor: "bg-fuchsia-100 text-fuchsia-800",
           },
           {
             title: "Purchases Records",
@@ -235,6 +255,26 @@ export function DashboardMenuCards({ userRole }: DashboardMenuCardsProps) {
             badgeColor: "bg-indigo-100 text-indigo-800",
           },
           {
+            title: "Old Received",
+            description: "Upload past developer vouchers, deposit slips, BIR 2307 and ORs for AI to read and record",
+            icon: Inbox,
+            href: "/dashboard/admin/old-received",
+            color: "from-violet-500 to-indigo-600",
+            bgColor: "bg-violet-50/80 border-violet-200",
+            badge: "AI",
+            badgeColor: "bg-violet-100 text-violet-800",
+          },
+          {
+            title: "Old Releases",
+            description: "Upload past commission slips and release deposit slips for AI to read and record",
+            icon: Send,
+            href: "/dashboard/admin/old-releases",
+            color: "from-fuchsia-500 to-violet-600",
+            bgColor: "bg-fuchsia-50/80 border-fuchsia-200",
+            badge: "AI",
+            badgeColor: "bg-fuchsia-100 text-fuchsia-800",
+          },
+          {
             title: "Commission Generator",
             description: "Track sales and calculate commissions",
             icon: Calculator,
@@ -287,6 +327,26 @@ export function DashboardMenuCards({ userRole }: DashboardMenuCardsProps) {
             bgColor: "bg-indigo-50/80 border-indigo-200",
             badge: "AI",
             badgeColor: "bg-indigo-100 text-indigo-800",
+          },
+          {
+            title: "Old Received",
+            description: "Upload past developer vouchers, deposit slips, BIR 2307 and ORs for AI to read and record",
+            icon: Inbox,
+            href: "/dashboard/secretary/old-received",
+            color: "from-violet-500 to-indigo-600",
+            bgColor: "bg-violet-50/80 border-violet-200",
+            badge: "AI",
+            badgeColor: "bg-violet-100 text-violet-800",
+          },
+          {
+            title: "Old Releases",
+            description: "Upload past commission slips and release deposit slips for AI to read and record",
+            icon: Send,
+            href: "/dashboard/secretary/old-releases",
+            color: "from-fuchsia-500 to-violet-600",
+            bgColor: "bg-fuchsia-50/80 border-fuchsia-200",
+            badge: "AI",
+            badgeColor: "bg-fuchsia-100 text-fuchsia-800",
           },
           {
             title: "Purchases Records",

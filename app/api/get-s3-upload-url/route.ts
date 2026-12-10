@@ -157,14 +157,16 @@ export async function POST(request: NextRequest) {
       const uniqueId = uuidv4();
       finalFileName = `${safeDocType}_${Date.now()}_${uniqueId.slice(0, 8)}.${ext}`;
       s3Key = `collector/${safeDocType}/${year}/${month}/${finalFileName}`;
-    } else if (category === "attachment-reader") {
+    } else if (category === "attachment-reader" || category === "old-received" || category === "old-release") {
       const now = new Date();
       const year = now.getFullYear();
       const month = String(now.getMonth() + 1).padStart(2, "0");
       const date = String(now.getDate()).padStart(2, "0");
+      const folder =
+        category === "old-received" ? "old_received" : category === "old-release" ? "old_releases" : "attachment_reader";
       const safeBase = (rawFileName || "file").replace(/\.[^/.]+$/, "").replace(/[^\w\-]/g, "_").slice(0, 60);
       finalFileName = `${safeBase}_${uuidv4().slice(0, 8)}_${Date.now()}.${ext}`;
-      s3Key = `lrsync/attachment_reader/${year}/${month}/${date}/${finalFileName}`;
+      s3Key = `lrsync/${folder}/${year}/${month}/${date}/${finalFileName}`;
     } else if (category === "release") {
       const now = new Date();
       const year = now.getFullYear();

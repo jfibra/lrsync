@@ -34,6 +34,8 @@ import {
   MessageSquare,
   Sparkles,
   ScanText,
+  Inbox,
+  Send,
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -273,6 +275,22 @@ export function DashboardHeader() {
         href: (slug) => `/dashboard/${slug}/releases`,
         icon: Layers,
         roles: ["super_admin", "secretary"],
+        group: "commissions",
+      },
+      {
+        label: "Old Received",
+        description: "Past developer vouchers, deposit slips, 2307 & ORs read by AI",
+        href: (slug) => `/dashboard/${slug}/old-received`,
+        icon: Inbox,
+        roles: ["super_admin", "admin", "secretary"],
+        group: "commissions",
+      },
+      {
+        label: "Old Releases",
+        description: "Past commission slips & release deposit slips read by AI",
+        href: (slug) => `/dashboard/${slug}/old-releases`,
+        icon: Send,
+        roles: ["super_admin", "admin", "secretary"],
         group: "commissions",
       },
       {

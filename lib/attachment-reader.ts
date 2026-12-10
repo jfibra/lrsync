@@ -362,14 +362,17 @@ export async function buildAiInputFromStoredFile(
   return { images: [compressed.base64], text: null, pageCount: 1 }
 }
 
-export async function uploadReaderFile(prepared: PreparedReaderFile): Promise<string> {
+export async function uploadReaderFile(
+  prepared: PreparedReaderFile,
+  category: "attachment-reader" | "old-received" | "old-release" = "attachment-reader"
+): Promise<string> {
   const presignedRes = await fetch("/api/get-s3-upload-url", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       fileName: prepared.uploadFileName,
       fileType: prepared.uploadMime,
-      category: "attachment-reader",
+      category,
     }),
   })
   if (!presignedRes.ok) throw new Error("Could not authorize the upload")
