@@ -6,6 +6,7 @@ import { useAuth } from "@/contexts/auth-context"
 import { logNotification } from "@/utils/logNotification"
 import { formatS3Url } from "@/utils/s3-url"
 import { AttachmentViewer } from "@/components/attachment-viewer"
+import { ReaderFolderProgress } from "@/components/reader-folder-progress"
 import {
   buildAiInputFromStoredFile,
   expandReaderSelection,
@@ -15,6 +16,8 @@ import {
   type ReaderFileKind,
   type ReaderSourceFile,
   collectDroppedFiles,
+  dropQueuedDuplicates,
+  readerSourceKey,
   shortFolderLabel,
   type ReaderPick,
 } from "@/lib/attachment-reader"
@@ -148,7 +151,8 @@ interface OldRecordRow extends ReviewFields {
 type SortKey = "newest" | "oldest" | "document_date" | "amount"
 
 const CONCURRENCY = 3
-const MAX_FILES_PER_UPLOAD = 300
+// Per pick / drop. Several folders can be added one after another, each up to this many files.
+const MAX_FILES_PER_UPLOAD = 1000
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100]
 // A row still "processing" this long after its last update was interrupted (tab closed before the
 // AI result was saved). The AI call itself is capped at ~60s on the server.
@@ -287,6 +291,10 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
   const [dragActive, setDragActive] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
+  // Several picks / drops can be opening at once (folders added one after another)
+  const expandingCountRef = useRef(0)
+  // Files already in the upload list, so adding the same folder twice does not upload it twice
+  const queuedKeysRef = useRef<Set<string>>(new Set())
   const pendingRef = useRef<QueueItem[]>([])
   const activeWorkersRef = useRef(0)
   const batchStatsRef = useRef<
@@ -550,33 +558,59 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
     }
   }, [processJob, finishBatchIfComplete, scheduleRefresh])
 
+  const beginExpanding = useCallback(() => {
+    expandingCountRef.current++
+    setExpanding(true)
+  }, [])
+
+  const endExpanding = useCallback(() => {
+    expandingCountRef.current = Math.max(0, expandingCountRef.current - 1)
+    setExpanding(expandingCountRef.current > 0)
+  }, [])
+
+  /**
+   * Adds picked / dropped files to the upload list as one batch. Can run while earlier folders are
+   * still opening or uploading, so several folders can be added one after another.
+   * `alreadyCounted`: the caller already called beginExpanding (the drop handler does).
+   */
   const handleFiles = useCallback(
-    async (list: FileList | (File | ReaderPick)[] | null) => {
-      if (!list || list.length === 0) {
-        setExpanding(false)
-        return
-      }
-      if (tableMissing) {
-        setExpanding(false)
-        toast.error(`The ${cfg.title} table is not set up yet. Run the database script first.`)
-        return
-      }
-      setExpanding(true)
+    async (list: FileList | (File | ReaderPick)[] | null, alreadyCounted = false) => {
+      // Copy now: the input is cleared below, which empties its live FileList
+      const picks = list ? Array.from(list as ArrayLike<File | ReaderPick>) : []
+      if (!alreadyCounted) beginExpanding()
+      if (fileInputRef.current) fileInputRef.current.value = ""
+      if (folderInputRef.current) folderInputRef.current.value = ""
       try {
-        const { files, skipped } = await expandReaderSelection(Array.from(list as ArrayLike<File | ReaderPick>))
+        if (picks.length === 0) return
+        if (tableMissing) {
+          toast.error(`The ${cfg.title} table is not set up yet. Run the database script first.`)
+          return
+        }
+        const { files, skipped } = await expandReaderSelection(picks)
         if (skipped.length > 0) {
           const preview = skipped.slice(0, 3).join("; ")
           toast.warning(`Skipped ${skipped.length} file(s): ${preview}${skipped.length > 3 ? "; …" : ""}`)
         }
-        if (files.length === 0) {
-          if (skipped.length === 0) toast.error("No images or PDFs found.")
+        const { fresh, duplicates } = dropQueuedDuplicates(files, queuedKeysRef.current)
+        if (duplicates > 0) {
+          toast.info(
+            `Skipped ${duplicates} file${duplicates === 1 ? "" : "s"} already in the upload list${
+              fresh.length === 0 ? ": this was already added. To upload it again, use Clear list once it finishes" : ""
+            }.`
+          )
+        }
+        if (fresh.length === 0) {
+          if (files.length === 0 && skipped.length === 0) toast.error("No images or PDFs found.")
           return
         }
-        let accepted = files
-        if (files.length > MAX_FILES_PER_UPLOAD) {
-          accepted = files.slice(0, MAX_FILES_PER_UPLOAD)
-          toast.warning(`Only the first ${MAX_FILES_PER_UPLOAD} files were added. Upload the rest in another batch.`)
+        let accepted = fresh
+        if (fresh.length > MAX_FILES_PER_UPLOAD) {
+          accepted = fresh.slice(0, MAX_FILES_PER_UPLOAD)
+          toast.warning(
+            `Only the first ${MAX_FILES_PER_UPLOAD} of ${fresh.length} files were added. Add the rest (or each sub-folder) separately.`
+          )
         }
+
         const batchId = newBatchId()
         const jobs: QueueItem[] = accepted.map((source, idx) => ({
           key: `${batchId}_${idx}`,
@@ -589,20 +623,28 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
           new Set(accepted.map((f) => f.sourceFolder).filter((f): f is string => Boolean(f)))
         ).slice(0, 50)
         batchStatsRef.current[batchId] = { total: jobs.length, done: 0, failed: 0, unreadable: 0, folders }
+        for (const source of accepted) queuedKeysRef.current.add(readerSourceKey(source))
         setQueue((prev) => [...prev, ...jobs])
         pendingRef.current.push(...jobs)
-        toast.info(`Processing ${jobs.length} file${jobs.length === 1 ? "" : "s"}…`)
+        const topFolders = Array.from(new Set(folders.map((f) => f.split("/")[0])))
+        toast.info(
+          `Added ${jobs.length} file${jobs.length === 1 ? "" : "s"}${
+            topFolders.length === 1
+              ? ` from ${shortFolderLabel(topFolders[0], 40)}`
+              : topFolders.length > 1
+                ? ` from ${topFolders.length} folders`
+                : ""
+          } to the upload list.`
+        )
         pump()
       } catch (err: any) {
         console.error("Failed to read selection:", err)
         toast.error(err?.message || "Could not read the selected files")
       } finally {
-        setExpanding(false)
-        if (fileInputRef.current) fileInputRef.current.value = ""
-        if (folderInputRef.current) folderInputRef.current.value = ""
+        endExpanding()
       }
     },
-    [pump, tableMissing, cfg.title]
+    [beginExpanding, endExpanding, pump, tableMissing, cfg.title]
   )
 
   const retryQueueItem = (item: QueueItem) => {
@@ -624,7 +666,9 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
 
   const activeCount = queue.filter((q) => q.status !== "done" && q.status !== "error").length
   const doneCount = queue.filter((q) => q.status === "done").length
+  const hasFolderUploads = queue.some((q) => Boolean(q.source.sourceFolder))
   const errorCount = queue.filter((q) => q.status === "error").length
+  const unreadableCount = queue.filter((q) => q.status === "done" && q.reading?.unreadable_reason).length
   const isProcessing = activeCount > 0
   const queueProgress = queue.length > 0 ? Math.round(((doneCount + errorCount) / queue.length) * 100) : 0
   const savedBytes = queue.reduce(
@@ -643,7 +687,13 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
     return () => window.removeEventListener("beforeunload", handler)
   }, [isBusy])
 
-  const clearFinished = () => setQueue((prev) => prev.filter((q) => q.status !== "done" && q.status !== "error"))
+  const clearFinished = () =>
+    setQueue((prev) => {
+      const left = prev.filter((q) => q.status !== "done" && q.status !== "error")
+      // Cleared files can be added again later
+      queuedKeysRef.current = new Set(left.map((q) => readerSourceKey(q.source)))
+      return left
+    })
 
   // ----- Re-read -----
   type RereadTarget = Pick<OldRecordRow, "id" | "file_url" | "file_kind" | "file_name">
@@ -1061,26 +1111,26 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
           onDrop={(e) => {
             e.preventDefault()
             setDragActive(false)
-            if (expanding) return
-            // Opens dropped folders too, keeping each file's folder path
+            // Opens dropped folders too (several at once), keeping each file's folder path.
+            // Must start inside this handler: the drop data is cleared once it returns.
             const pending = collectDroppedFiles(e.dataTransfer)
-            setExpanding(true)
+            beginExpanding()
             pending
               .then((picks) => {
                 if (picks.length === 0) {
-                  setExpanding(false)
+                  endExpanding()
                   toast.error("No files found in what was dropped.")
                   return
                 }
-                return handleFiles(picks)
+                return handleFiles(picks, true)
               })
               .catch((err) => {
                 console.error("Could not open the dropped files:", err)
-                setExpanding(false)
-                toast.error("Could not open what was dropped. Try Choose a folder instead.")
+                endExpanding()
+                toast.error("Could not open what was dropped. Try Add a folder instead.")
               })
           }}
-          onClick={() => !expanding && fileInputRef.current?.click()}
+          onClick={() => fileInputRef.current?.click()}
           className={`cursor-pointer rounded-xl border-2 border-dashed p-8 text-center transition-colors ${
             dragActive ? "border-indigo-500 bg-indigo-50" : "border-slate-300 bg-slate-50 hover:bg-slate-100"
           } ${tableMissing ? "opacity-60" : ""}`}
@@ -1103,57 +1153,60 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
             onClick={(e) => e.stopPropagation()}
             onChange={(e) => handleFiles(e.target.files)}
           />
-          {expanding ? (
-            <div className="flex flex-col items-center gap-2 text-slate-600">
-              <Loader2 className="h-8 w-8 animate-spin text-indigo-600" />
-              <p className="text-sm font-medium">Opening files / unzipping…</p>
-            </div>
-          ) : (
-            <div className="flex flex-col items-center gap-2">
+          <div className="flex flex-col items-center gap-2">
+            {expanding ? (
+              <Loader2 className="h-10 w-10 animate-spin text-indigo-600" />
+            ) : (
               <UploadCloud className="h-10 w-10 text-indigo-600" />
-              <p className="text-base font-semibold text-slate-800">
-                Drop images, PDFs, ZIPs or whole folders here, or click to browse
+            )}
+            <p className="text-base font-semibold text-slate-800">
+              Drop images, PDFs, ZIPs or whole folders here, or click to browse
+            </p>
+            {expanding && (
+              <p className="text-sm font-medium text-indigo-700">
+                Opening files / unzipping… You can add more folders meanwhile.
               </p>
-              <p className="text-xs text-slate-500">
-                {kind === "received"
-                  ? "Developer vouchers, deposit slips, BIR 2307, ORs"
-                  : "Commission vouchers / slips, deposit slips"}{" "}
-                · Multiple files · ZIPs are unzipped · Files are compressed before upload · Each file is read by AI
-              </p>
-              <div className="flex flex-wrap justify-center gap-2 pt-1">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="bg-white"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    fileInputRef.current?.click()
-                  }}
-                >
-                  <FileText className="h-4 w-4 mr-1.5" />
-                  Choose files
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="bg-white"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    folderInputRef.current?.click()
-                  }}
-                >
-                  <FolderOpen className="h-4 w-4 mr-1.5" />
-                  Choose a folder
-                </Button>
-              </div>
-              <p className="text-xs text-slate-500">
-                To record which folder each file came from, use Choose a folder or drag the folder in. Files picked one
-                by one have no folder (the browser does not share it).
-              </p>
+            )}
+            <p className="text-xs text-slate-500">
+              {kind === "received"
+                ? "Developer vouchers, deposit slips, BIR 2307, ORs"
+                : "Commission vouchers / slips, deposit slips"}{" "}
+              · Multiple files · ZIPs are unzipped · Files are compressed before upload · Each file is read by AI
+            </p>
+            <div className="flex flex-wrap justify-center gap-2 pt-1">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="bg-white"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  fileInputRef.current?.click()
+                }}
+              >
+                <FileText className="h-4 w-4 mr-1.5" />
+                Choose files
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="bg-white"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  folderInputRef.current?.click()
+                }}
+              >
+                <FolderOpen className="h-4 w-4 mr-1.5" />
+                {hasFolderUploads ? "Add another folder" : "Add a folder"}
+              </Button>
             </div>
-          )}
+            <p className="text-xs text-slate-500 max-w-2xl">
+              Several folders: add them one after another (each joins the upload list), pick a parent folder to include
+              every folder inside it, or select several folders and drag them in together. The folder each file came
+              from is recorded; files picked one by one have no folder (the browser does not share it).
+            </p>
+          </div>
         </div>
 
         {queue.length > 0 && (
@@ -1169,7 +1222,9 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                   <span className="font-medium text-slate-800">Finished {queue.length} file(s)</span>
                 )}
                 <span className="ml-2 text-slate-500">
-                  · {doneCount} read{errorCount > 0 ? ` · ${errorCount} failed` : ""}
+                  · {doneCount - unreadableCount} read
+                  {unreadableCount > 0 ? ` · ${unreadableCount} unreadable` : ""}
+                  {errorCount > 0 ? ` · ${errorCount} failed` : ""}
                   {savedBytes > 0 ? ` · saved ${formatBytes(savedBytes)}` : ""}
                 </span>
               </div>
@@ -1183,6 +1238,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
             <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
               <div className="h-full bg-indigo-600 transition-all" style={{ width: `${queueProgress}%` }} />
             </div>
+            <ReaderFolderProgress items={queue} />
             <div className="max-h-80 overflow-y-auto rounded-lg border divide-y">
               {queue.map((item) => {
                 const kindIsPdf = item.source.file.name.toLowerCase().endsWith(".pdf")

@@ -557,6 +557,33 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${(bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`
 }
 
+/**
+ * Identifies a file in the upload list, so adding the same folder twice does not upload its files
+ * twice. (Not lastModified: files unzipped in the browser get a new one each time.)
+ */
+export function readerSourceKey(source: ReaderSourceFile): string {
+  return [source.sourceFolder ?? "", source.sourceZip ?? "", source.file.name, source.file.size].join("|")
+}
+
+/**
+ * Removes files that are already in the upload list (`queued`) or repeated within this selection.
+ * Does not change `queued`.
+ */
+export function dropQueuedDuplicates(
+  files: ReaderSourceFile[],
+  queued: ReadonlySet<string>
+): { fresh: ReaderSourceFile[]; duplicates: number } {
+  const seen = new Set<string>()
+  const fresh: ReaderSourceFile[] = []
+  for (const source of files) {
+    const key = readerSourceKey(source)
+    if (queued.has(key) || seen.has(key)) continue
+    seen.add(key)
+    fresh.push(source)
+  }
+  return { fresh, duplicates: files.length - fresh.length }
+}
+
 /** Short label for a long folder path: keeps the last two folders ("…/2020/OCT"). */
 export function shortFolderLabel(path: string, maxChars = 36): string {
   if (path.length <= maxChars) return path
