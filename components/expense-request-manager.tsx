@@ -93,6 +93,7 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
   const [selectedItemForView, setSelectedItemForView] = useState<ExpenseRequestRecord | null>(null)
 
   const [sendingEmailId, setSendingEmailId] = useState<string | null>(null)
+  const [deletingInvoiceId, setDeletingInvoiceId] = useState<string | null>(null)
   const [potModalInvoice, setPotModalInvoice] = useState<ExpenseInvoiceRecord | null>(null)
 
   const isAnthonyLeuterio =
@@ -345,6 +346,150 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
       fetchData()
     } catch (err: any) {
       alert("Error deleting expense request: " + (err?.message || "Failed"))
+    }
+  }
+
+  /** Vouchers already converted into a Purchase record cannot be deleted; approved ones only by a super admin. */
+  const canDeleteInvoice = (inv: ExpenseInvoiceRecord) =>
+    inv.status !== "converted" && !inv.converted_purchase_id && (role === "super_admin" || inv.status !== "approved")
+
+  /**
+   * Deletes an expense voucher (soft delete, like itemized requests) and frees its itemized
+   * requests: if another active voucher has the same items (a duplicate), they move to that
+   * voucher; otherwise they go back to Pending so they can be put on a new voucher.
+   */
+  const handleDeleteInvoice = async (inv: ExpenseInvoiceRecord) => {
+    if (!inv.id || !canDeleteInvoice(inv)) return
+    const listedIds = Array.isArray(inv.expense_request_ids) ? inv.expense_request_ids.filter(Boolean) : []
+    setDeletingInvoiceId(inv.id)
+    try {
+      // Itemized requests on this voucher: listed on it, or pointing at it
+      const { data: linked, error: linkedError } = await supabase
+        .from("expense_requests")
+        .select("id, status, expense_invoice_id")
+        .eq("is_deleted", false)
+        .eq("expense_invoice_id", inv.id)
+      if (linkedError) throw linkedError
+      const requestIds = Array.from(new Set([...listedIds, ...(linked || []).map((r: any) => String(r.id))]))
+
+      let requestRows: { id: string; status: string | null; expense_invoice_id: string | null }[] = []
+      if (requestIds.length > 0) {
+        const { data, error } = await supabase
+          .from("expense_requests")
+          .select("id, status, expense_invoice_id")
+          .eq("is_deleted", false)
+          .in("id", requestIds)
+        if (error) throw error
+        requestRows = (data || []) as typeof requestRows
+      }
+
+      // Other active vouchers with any of the same items (e.g. a duplicate of this one)
+      let others: Pick<ExpenseInvoiceRecord, "id" | "invoice_number" | "status" | "expense_request_ids">[] = []
+      if (requestIds.length > 0) {
+        const { data, error } = await supabase
+          .from("expense_request_invoices")
+          .select("id, invoice_number, status, expense_request_ids")
+          .eq("is_deleted", false)
+          .neq("id", inv.id)
+          .overlaps("expense_request_ids", requestIds)
+        if (error) throw error
+        others = (data || []) as typeof others
+      }
+
+      // What happens to each item (only items that point at this voucher, or at no voucher)
+      const moveTo = new Map<string, (typeof others)[number]>()
+      const toPending: string[] = []
+      for (const r of requestRows) {
+        if (r.status === "converted") continue
+        if (r.expense_invoice_id && r.expense_invoice_id !== inv.id) continue
+        const other = others.find((o) => (o.expense_request_ids || []).includes(r.id))
+        if (other) moveTo.set(r.id, other)
+        else toPending.push(r.id)
+      }
+      const movedVouchers = Array.from(new Set(Array.from(moveTo.values()).map((o) => `#${o.invoice_number}`)))
+
+      const lines = [
+        `Delete expense voucher #${inv.invoice_number} (${formatCurrency(inv.total || 0)})?`,
+        "",
+        inv.status === "approved"
+          ? "This voucher was already APPROVED and signed. Its approval is deleted with it.\n"
+          : "",
+        toPending.length > 0
+          ? `${toPending.length} itemized request(s) go back to Pending so they can be put on a new voucher.`
+          : "",
+        moveTo.size > 0
+          ? `${moveTo.size} itemized request(s) stay on ${movedVouchers.join(", ")}, which has the same items.`
+          : "",
+      ].filter((l, i) => l !== "" || i === 1)
+      if (!confirm(lines.join("\n"))) return
+
+      const now = new Date().toISOString()
+      const { error: deleteError } = await supabase
+        .from("expense_request_invoices")
+        .update({ is_deleted: true, deleted_at: now, updated_at: now })
+        .eq("id", inv.id)
+      if (deleteError) throw deleteError
+
+      if (toPending.length > 0) {
+        const { error } = await supabase
+          .from("expense_requests")
+          .update({
+            status: "pending",
+            expense_invoice_id: null,
+            expense_invoice_number: null,
+            approved_at: null,
+            approved_by: null,
+            updated_at: now,
+          })
+          .in("id", toPending)
+        if (error) throw error
+      }
+      // Items that are also on another voucher now point at it, with that voucher's status
+      const byOther = new Map<string, string[]>()
+      moveTo.forEach((o, reqId) => byOther.set(o.id!, [...(byOther.get(o.id!) || []), reqId]))
+      for (const [otherId, ids] of Array.from(byOther.entries())) {
+        const other = others.find((o) => o.id === otherId)!
+        const status = other.status === "approved" ? "approved" : other.status === "rejected" ? "rejected" : "invoiced"
+        const { error } = await supabase
+          .from("expense_requests")
+          .update({
+            status,
+            expense_invoice_id: other.id,
+            expense_invoice_number: other.invoice_number,
+            updated_at: now,
+          })
+          .in("id", ids)
+        if (error) throw error
+      }
+
+      if (profile?.id) {
+        await logNotification(supabase, {
+          action: "expense_invoice_deleted",
+          description: `Deleted expense voucher #${inv.invoice_number} (${formatCurrency(inv.total || 0)}, ${inv.status || "pending_approval"})${
+            toPending.length ? `; ${toPending.length} item(s) back to Pending` : ""
+          }${moveTo.size ? `; ${moveTo.size} item(s) stay on ${movedVouchers.join(", ")}` : ""}`,
+          ip_address: null,
+          location: null,
+          meta: JSON.stringify({
+            invoice_id: inv.id,
+            invoice_number: inv.invoice_number,
+            total: inv.total,
+            status: inv.status,
+            requests_back_to_pending: toPending,
+            requests_moved: Object.fromEntries(Array.from(moveTo.entries()).map(([k, o]) => [k, o.invoice_number])),
+          }),
+          user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
+          user_email: profile.email || "",
+          user_name: profile.full_name || profile.email || profile.id,
+          user_uuid: profile.id,
+        })
+      }
+      fetchData()
+    } catch (err: any) {
+      console.error("Error deleting expense voucher:", err)
+      alert("Error deleting expense voucher: " + (err?.message || "Failed"))
+    } finally {
+      setDeletingInvoiceId(null)
     }
   }
 
@@ -1230,6 +1375,20 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
                                       : inv.email_sent_at
                                       ? "Resend Email"
                                       : "Send Email"}
+                                  </Button>
+                                )}
+
+                                {canDeleteInvoice(inv) && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={deletingInvoiceId === inv.id}
+                                    onClick={() => handleDeleteInvoice(inv)}
+                                    className="h-8 text-xs border-red-300 text-red-600 hover:bg-red-50 hover:text-red-700 bg-white"
+                                    title="Delete this expense voucher"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 mr-1" />
+                                    {deletingInvoiceId === inv.id ? "Deleting..." : "Delete"}
                                   </Button>
                                 )}
                               </div>
