@@ -116,6 +116,11 @@ export function DashboardHeader() {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = React.useState(false)
   const [notifications, setNotifications] = useState<any[]>([])
   const [loadingNotifications, setLoadingNotifications] = useState(false)
+  // Notices addressed to this user (e.g. "your expense voucher was approved"); every role gets these.
+  const [myNotices, setMyNotices] = useState<any[]>([])
+  const [lastSeenNoticeId, setLastSeenNoticeId] = useState(0)
+  // Last-seen id when the bell was opened, so notices stay marked "New" while the menu is open.
+  const [seenIdAtOpen, setSeenIdAtOpen] = useState(0)
   const [hasWebmailAccess, setHasWebmailAccess] = useState(false)
 
   useEffect(() => {
@@ -153,10 +158,73 @@ export function DashboardHeader() {
     window.location.href = "/login"
   }
 
+  const isStaff = profile?.role === "super_admin" || profile?.role === "admin"
+  const seenKey = user?.id ? `lrsync:notices-seen:${user.id}` : null
+
+  const fetchMyNotices = React.useCallback(async () => {
+    if (!user?.id) return
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession()
+      const res = await fetch("/api/my-notifications", {
+        headers: session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {},
+        cache: "no-store",
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && Array.isArray(data.notifications)) setMyNotices(data.notifications)
+    } catch {
+      // keep what we have
+    }
+  }, [user?.id])
+
+  useEffect(() => {
+    if (authLoading || !user?.id) {
+      setMyNotices([])
+      return
+    }
+    setLastSeenNoticeId(Number((seenKey && window.localStorage.getItem(seenKey)) || 0))
+    fetchMyNotices()
+    const onVisible = () => {
+      if (document.visibilityState === "visible") fetchMyNotices()
+    }
+    document.addEventListener("visibilitychange", onVisible)
+    const timer = window.setInterval(fetchMyNotices, 3 * 60 * 1000)
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible)
+      window.clearInterval(timer)
+    }
+  }, [authLoading, user?.id, seenKey, fetchMyNotices])
+
+  const unreadNoticeCount = myNotices.filter((n) => Number(n.id) > lastSeenNoticeId).length
+
+  const markNoticesSeen = () => {
+    setSeenIdAtOpen(lastSeenNoticeId)
+    const maxId = myNotices.reduce((max, n) => Math.max(max, Number(n.id) || 0), 0)
+    if (maxId > lastSeenNoticeId) {
+      setLastSeenNoticeId(maxId)
+      if (seenKey) window.localStorage.setItem(seenKey, String(maxId))
+    }
+  }
+
+  // Bell list: staff see the activity feed plus their own notices; everyone else only their notices.
+  const bellItems = React.useMemo(() => {
+    const mine = myNotices.map((n) => ({ ...n, forMe: true }))
+    const mineIds = new Set(mine.map((n) => n.id))
+    const feed = isStaff
+      ? notifications.filter(
+          (n) => n.action !== "user_login" && n.action !== "dashboard_access" && !mineIds.has(n.id)
+        )
+      : []
+    return [...mine, ...feed].sort((a, b) => Number(b.id) - Number(a.id))
+  }, [myNotices, notifications, isStaff])
+
   // Fetch recent notifications for the logged-in user
   useEffect(() => {
     const fetchNotifications = async () => {
       if (!profile?.id) return
+      // The activity feed is for Super Admin / Admin; others only get notices addressed to them.
+      if (profile.role !== "super_admin" && profile.role !== "admin") return
       setLoadingNotifications(true)
       const { data, error } = await supabase
         .from("notifications")
@@ -581,30 +649,49 @@ export function DashboardHeader() {
             )}
 
             {/* Notification Bell */}
-            {!authLoading && user && profile && (profile.role === "super_admin" || profile.role === "admin") && (
-              <DropdownMenu>
+            {!authLoading && user && profile && (
+              <DropdownMenu
+                onOpenChange={(open) => {
+                  if (open) {
+                    markNoticesSeen()
+                    fetchMyNotices()
+                  }
+                }}
+              >
                 <DropdownMenuTrigger asChild>
                   <Button variant="ghost" size="icon" className="relative text-white hover:bg-white/10">
                     <Bell className="h-5 w-5" />
-                    {notifications.length > 0 && (
-                      <span className="absolute top-1.5 right-1.5 inline-block h-2 w-2 rounded-full bg-red-500 ring-2 ring-[#1a242f]" />
+                    {unreadNoticeCount > 0 ? (
+                      <span className="absolute top-0.5 right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold leading-none text-white ring-2 ring-[#1a242f]">
+                        {unreadNoticeCount > 9 ? "9+" : unreadNoticeCount}
+                      </span>
+                    ) : (
+                      isStaff &&
+                      notifications.length > 0 && (
+                        <span className="absolute top-1.5 right-1.5 inline-block h-2 w-2 rounded-full bg-red-500 ring-2 ring-[#1a242f]" />
+                      )
                     )}
-                    <span className="sr-only">Show notifications</span>
+                    <span className="sr-only">
+                      {unreadNoticeCount > 0
+                        ? `${unreadNoticeCount} new notification${unreadNoticeCount === 1 ? "" : "s"}`
+                        : "Show notifications"}
+                    </span>
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-80 bg-white text-slate-900">
-                  <DropdownMenuLabel className="font-bold">Recent Notifications</DropdownMenuLabel>
+                  <DropdownMenuLabel className="font-bold">
+                    {isStaff ? "Recent Notifications" : "Notifications"}
+                  </DropdownMenuLabel>
                   <DropdownMenuSeparator />
-                  {loadingNotifications ? (
+                  {loadingNotifications && bellItems.length === 0 ? (
                     <div className="p-4 text-center text-xs text-muted-foreground">Loading...</div>
-                  ) : notifications.filter(
-                      (notif) => notif.action !== "user_login" && notif.action !== "dashboard_access"
-                    ).length === 0 ? (
-                    <div className="p-4 text-center text-xs text-muted-foreground">No recent activities.</div>
+                  ) : bellItems.length === 0 ? (
+                    <div className="p-4 text-center text-xs text-muted-foreground">
+                      {isStaff ? "No recent activities." : "No notifications yet."}
+                    </div>
                   ) : (
                     <div className="max-h-80 overflow-y-auto">
-                      {notifications
-                        .filter((notif) => notif.action !== "user_login" && notif.action !== "dashboard_access")
+                      {bellItems
                         .slice(0, 10)
                         .map((notif) => {
                           let parsedMeta: any = null
@@ -616,11 +703,40 @@ export function DashboardHeader() {
                           }
                           const collectionId =
                             parsedMeta?.collection_id || parsedMeta?.collector_transaction_id || null
-                          const deepLinkHref = collectionId
+                          const noticeLink =
+                            notif.forMe && typeof parsedMeta?.link_path === "string" && parsedMeta.link_path.startsWith("/")
+                              ? parsedMeta.link_path
+                              : null
+                          const deepLinkHref = noticeLink
+                            ? noticeLink
+                            : collectionId
                             ? `/dashboard/${roleSlug}/cheque-verification?collection_id=${encodeURIComponent(collectionId)}`
                             : null
+                          const isNew = notif.forMe && Number(notif.id) > seenIdAtOpen
 
-                          const itemBody = (
+                          const itemBody = notif.forMe ? (
+                            <>
+                              <span className="font-semibold text-xs text-emerald-800 flex items-center gap-1.5">
+                                {notif.action === "expense_approval_notice"
+                                  ? "Expense Approved"
+                                  : notif.action.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase())}
+                                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                  {isNew ? "New" : "For you"}
+                                </span>
+                              </span>
+                              <span className="text-xs text-slate-700 line-clamp-3">
+                                {parsedMeta?.recipient_text || notif.description}
+                              </span>
+                              {parsedMeta?.message && (
+                                <span className="text-[11px] italic text-slate-600 line-clamp-2">
+                                  &ldquo;{parsedMeta.message}&rdquo;
+                                </span>
+                              )}
+                              <span className="text-[10px] text-slate-400">
+                                From {notif.user_name || "LR Accounting"} &bull; {new Date(notif.created_at).toLocaleString()}
+                              </span>
+                            </>
+                          ) : (
                             <>
                               <span className="font-semibold text-xs text-[#001f3f] flex items-center gap-1.5">
                                 {notif.action.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase())}
@@ -640,7 +756,10 @@ export function DashboardHeader() {
                           return deepLinkHref ? (
                             <DropdownMenuItem
                               key={notif.id}
-                              className="flex flex-col items-start gap-1 cursor-pointer py-2.5"
+                              className={cn(
+                                "flex flex-col items-start gap-1 cursor-pointer py-2.5",
+                                notif.forMe && "bg-emerald-50/70 focus:bg-emerald-100"
+                              )}
                               asChild
                             >
                               <Link href={deepLinkHref}>{itemBody}</Link>
@@ -648,7 +767,10 @@ export function DashboardHeader() {
                           ) : (
                             <DropdownMenuItem
                               key={notif.id}
-                              className="flex flex-col items-start gap-1 cursor-default py-2.5"
+                              className={cn(
+                                "flex flex-col items-start gap-1 cursor-default py-2.5",
+                                notif.forMe && "bg-emerald-50/70 focus:bg-emerald-100"
+                              )}
                             >
                               {itemBody}
                             </DropdownMenuItem>

@@ -26,6 +26,7 @@ import {
   ExternalLink,
   RotateCcw,
   Paperclip,
+  BellRing,
 } from "lucide-react"
 import { format } from "date-fns"
 import Link from "next/link"
@@ -50,6 +51,12 @@ import {
 } from "@/components/expense-pot-attachments-modal"
 import type { ExpenseInvoiceRecord } from "@/components/expense-invoice-document"
 import { ExpenseApprovalAttachmentDialog } from "@/components/expense-manual-approval"
+import {
+  ExpenseApprovalNoticeDialog,
+  fetchApprovalNoticeLog,
+  type ApprovalNoticeLog,
+  type ApprovalNoticeTarget,
+} from "@/components/expense-approval-notice-dialog"
 
 interface ExpenseRequestManagerProps {
   role: "super_admin" | "secretary"
@@ -97,6 +104,10 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
   const [deletingInvoiceId, setDeletingInvoiceId] = useState<string | null>(null)
   const [approvalAttachInvoice, setApprovalAttachInvoice] = useState<ExpenseInvoiceRecord | null>(null)
   const [potModalInvoice, setPotModalInvoice] = useState<ExpenseInvoiceRecord | null>(null)
+  // "Approved" notices to the person who created a voucher / itemized request
+  const canNotifyRequester = role === "super_admin"
+  const [noticeTarget, setNoticeTarget] = useState<ApprovalNoticeTarget | null>(null)
+  const [noticeLog, setNoticeLog] = useState<ApprovalNoticeLog>({ invoices: {}, requests: {} })
 
   const isAnthonyLeuterio =
     user?.email?.toLowerCase() === "mindworth@gmail.com" ||
@@ -178,6 +189,27 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
   useEffect(() => {
     fetchData()
   }, [profile?.id, viewScope])
+
+  const loadNoticeLog = async () => {
+    try {
+      setNoticeLog(await fetchApprovalNoticeLog())
+    } catch (err) {
+      console.warn("Could not load approval notices:", err)
+    }
+  }
+
+  useEffect(() => {
+    if (canNotifyRequester && profile?.id) loadNoticeLog()
+  }, [canNotifyRequester, profile?.id])
+
+  // Links from approval notices open a tab and search, e.g. ?tab=invoices&q=EXP-202612-0046
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const tab = params.get("tab")
+    if (tab === "items" || tab === "invoices") setActiveTab(tab)
+    const q = params.get("q")
+    if (q) setSearchTerm(q)
+  }, [])
 
   const availableAreas = useMemo(() => {
     const set = new Set<string>()
@@ -1134,6 +1166,35 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
                                   </Button>
                                 )}
 
+                                {canNotifyRequester &&
+                                  (req.status === "approved" || req.status === "converted") && (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => setNoticeTarget({ kind: "items", requests: [req] })}
+                                      className={
+                                        noticeLog.requests[req.id]
+                                          ? "h-7 text-xs border-emerald-300 text-emerald-700 bg-emerald-50 hover:bg-emerald-100"
+                                          : "h-7 text-xs border-emerald-500 text-emerald-700 bg-white hover:bg-emerald-50 font-semibold"
+                                      }
+                                      title={
+                                        noticeLog.requests[req.id]
+                                          ? `${req.user_full_name || "Requester"} was notified ${format(
+                                              new Date(noticeLog.requests[req.id].sent_at),
+                                              "MMM dd, yyyy h:mm a"
+                                            )}. Click to notify again.`
+                                          : `Email ${req.user_full_name || "the requester"} and notify them in LR Accounting that this was approved`
+                                      }
+                                    >
+                                      {noticeLog.requests[req.id] ? (
+                                        <CheckCircle2 className="w-3.5 h-3.5 mr-1" />
+                                      ) : (
+                                        <BellRing className="w-3.5 h-3.5 mr-1" />
+                                      )}
+                                      {noticeLog.requests[req.id] ? "Notified" : "Notify"}
+                                    </Button>
+                                  )}
+
                                 {linkedInvoice && (
                                   <Button
                                     size="sm"
@@ -1326,6 +1387,20 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
                                     Converted on {format(new Date(inv.converted_at), "MMM dd, yyyy")}
                                   </div>
                                 )}
+                                {noticeLog.invoices[inv.id] && (
+                                  <div
+                                    className="flex items-center gap-1 text-[10px] text-emerald-700 font-medium"
+                                    title={`Approval notice sent to ${
+                                      noticeLog.invoices[inv.id].recipient_email ||
+                                      noticeLog.invoices[inv.id].recipient_name ||
+                                      "the requester"
+                                    }${noticeLog.invoices[inv.id].sent_by ? ` by ${noticeLog.invoices[inv.id].sent_by}` : ""}`}
+                                  >
+                                    <BellRing className="w-3 h-3" />
+                                    Requester notified{" "}
+                                    {format(new Date(noticeLog.invoices[inv.id].sent_at), "MMM dd, yyyy")}
+                                  </div>
+                                )}
                               </div>
                             </TableCell>
                             <TableCell className="text-right">
@@ -1377,6 +1452,23 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
                                     </Button>
                                   )
                                 })()}
+
+                                {canNotifyRequester && (isApproved || isConverted) && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => setNoticeTarget({ kind: "voucher", invoice: inv })}
+                                    className={
+                                      noticeLog.invoices[inv.id]
+                                        ? "h-8 text-xs border-emerald-300 text-emerald-700 bg-emerald-50 hover:bg-emerald-100"
+                                        : "h-8 text-xs border-emerald-500 text-emerald-700 bg-white hover:bg-emerald-50 font-semibold"
+                                    }
+                                    title={`Email ${inv.requested_by_name || "the requester"} and notify them in LR Accounting that this voucher was approved`}
+                                  >
+                                    <BellRing className="w-3.5 h-3.5 mr-1" />
+                                    {noticeLog.invoices[inv.id] ? "Notify Again" : "Notify Requester"}
+                                  </Button>
+                                )}
 
                                 {role === "super_admin" && !isApproved && !isConverted && (
                                   <Button
@@ -1514,6 +1606,20 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
           setApprovalAttachInvoice(null)
           fetchData()
         }}
+      />
+
+      {/* Tell the voucher / item creator it was approved (email + bell notification) */}
+      <ExpenseApprovalNoticeDialog
+        target={noticeTarget}
+        lastNotice={
+          noticeTarget?.kind === "voucher"
+            ? noticeLog.invoices[noticeTarget.invoice.id]
+            : noticeTarget?.kind === "items" && noticeTarget.requests.length === 1
+            ? noticeLog.requests[noticeTarget.requests[0].id]
+            : null
+        }
+        onClose={() => setNoticeTarget(null)}
+        onSent={loadNoticeLog}
       />
 
       {/* Expense Voucher POT & Supporting Files Attachment Modal */}
