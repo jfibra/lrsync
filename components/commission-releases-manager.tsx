@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   Search,
@@ -24,6 +24,7 @@ import {
   History,
   Paperclip,
   Pencil,
+  Copy,
 } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -109,6 +110,14 @@ export interface CommissionReleaseRecord {
   created_at?: string
 }
 
+/** How many voucher #'s a release row shows before "+N more". */
+const VOUCHER_PREVIEW_COUNT = 3
+
+/** Lower-cases a voucher # (or a search for one) and drops leading "#", so "#17761a" finds "17761a". */
+function normalizeVoucherNo(value: string): string {
+  return String(value || "").trim().toLowerCase().replace(/^#+/, "").trim()
+}
+
 interface CommissionReleasesManagerProps {
   role: "super_admin" | "secretary"
 }
@@ -133,6 +142,9 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
   // search box still holds its title, the search matches that exact release only.
   const [focusRelease, setFocusRelease] = useState<{ id: string; title: string } | null>(null)
   const pendingFocusIdRef = useRef<string | null | undefined>(undefined)
+  // "All voucher #'s" modal for one release
+  const [voucherListRelease, setVoucherListRelease] = useState<CommissionReleaseRecord | null>(null)
+  const [voucherListFilter, setVoucherListFilter] = useState("")
 
   const handleReleaseEdited = (updated: CommissionReleaseRecord) => {
     setReleases((prev) => prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)))
@@ -336,7 +348,8 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
       } else if (q) {
         const m1 = (r.title || "").toLowerCase().includes(q)
         const m2 = (r.remarks || "").toLowerCase().includes(q)
-        const m3 = (r.voucher_numbers || []).some((vn) => vn.toLowerCase().includes(q))
+        const vq = normalizeVoucherNo(q)
+        const m3 = Boolean(vq) && (r.voucher_numbers || []).some((vn) => normalizeVoucherNo(vn).includes(vq))
         const m4 = (r.created_by_name || "").toLowerCase().includes(q)
         const m5 = (r.team_name || "").toLowerCase().includes(q)
         const m6 = (r.team_leader_name || "").toLowerCase().includes(q)
@@ -843,17 +856,53 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                         })()}
                       </TableCell>
                       <TableCell>
-                        <div className="flex flex-wrap gap-1 max-w-[220px]">
-                          {(r.voucher_numbers || []).map((vn, idx) => (
-                            <Badge
-                              key={`${vn}-${idx}`}
-                              variant="outline"
-                              className="text-[11px] border-sky-300 text-sky-800 bg-sky-50"
+                        {(() => {
+                          const all = r.voucher_numbers || []
+                          if (all.length === 0) return <span className="text-xs text-slate-400">—</span>
+                          // Vouchers matching the search go first, so a search hit is always visible.
+                          const vq = focusActive ? "" : normalizeVoucherNo(searchTerm)
+                          const isHit = (vn: string) => Boolean(vq) && normalizeVoucherNo(vn).includes(vq)
+                          const ordered = [...all.filter(isHit), ...all.filter((vn) => !isHit(vn))]
+                          const preview = ordered.slice(0, VOUCHER_PREVIEW_COUNT)
+                          const hiddenCount = all.length - preview.length
+                          const hiddenHits = ordered.slice(VOUCHER_PREVIEW_COUNT).filter(isHit).length
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setVoucherListFilter("")
+                                setVoucherListRelease(r)
+                              }}
+                              className="group block max-w-[220px] text-left"
+                              title={`View all ${all.length} voucher #'s in this release`}
                             >
-                              #{vn}
-                            </Badge>
-                          ))}
-                        </div>
+                              <span className="flex flex-wrap gap-1">
+                                {preview.map((vn, idx) => (
+                                  <span
+                                    key={`${vn}-${idx}`}
+                                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                                      isHit(vn)
+                                        ? "border-amber-400 bg-amber-100 text-amber-900"
+                                        : "border-sky-300 bg-sky-50 text-sky-800"
+                                    }`}
+                                  >
+                                    #{vn}
+                                  </span>
+                                ))}
+                                {hiddenCount > 0 && (
+                                  <span className="inline-flex items-center rounded-full border border-dashed border-sky-400 bg-white px-2 py-0.5 text-[11px] font-semibold text-sky-700 group-hover:bg-sky-50">
+                                    +{hiddenCount} more
+                                    {hiddenHits > 0 ? ` (${hiddenHits} match)` : ""}
+                                  </span>
+                                )}
+                              </span>
+                              <span className="mt-1 block text-[11px] font-semibold text-sky-700 group-hover:underline">
+                                {all.length} voucher{all.length === 1 ? "" : "s"} · View all
+                              </span>
+                            </button>
+                          )
+                        })()}
                       </TableCell>
                       <TableCell className="text-right font-bold text-[#001f3f]">
                         {formatCurrency(r.total_gross_comm)}
@@ -970,6 +1019,125 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
         className="hidden"
         onChange={(e) => handleAddPotFiles(e.target.files)}
       />
+
+      {/* All voucher #'s in one release */}
+      <Dialog
+        open={Boolean(voucherListRelease)}
+        onOpenChange={(o) => {
+          if (!o) {
+            setVoucherListRelease(null)
+            setVoucherListFilter("")
+          }
+        }}
+      >
+        <DialogContent className="max-w-2xl max-h-[85vh] overflow-hidden flex flex-col bg-white text-[#0f172a]">
+          {voucherListRelease &&
+            (() => {
+              const all = voucherListRelease.voucher_numbers || []
+              const fq = normalizeVoucherNo(voucherListFilter)
+              const pageQ = focusActive ? "" : normalizeVoucherNo(searchTerm)
+              const shown = all
+                .map((vn, idx) => ({ vn, idx }))
+                .filter(({ vn }) => !fq || normalizeVoucherNo(vn).includes(fq))
+              return (
+                <>
+                  <DialogHeader>
+                    <DialogTitle className="text-[#001f3f]">
+                      Vouchers in &ldquo;{voucherListRelease.title}&rdquo;
+                    </DialogTitle>
+                    <DialogDescription>
+                      {all.length} voucher{all.length === 1 ? "" : "s"} · Gross{" "}
+                      {formatCurrency(voucherListRelease.total_gross_comm)} · Net{" "}
+                      {formatCurrency(voucherListRelease.total_net_comm)}
+                    </DialogDescription>
+                  </DialogHeader>
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <div className="relative flex-1">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <Input
+                        value={voucherListFilter}
+                        onChange={(e) => setVoucherListFilter(e.target.value)}
+                        placeholder="Find a voucher # in this release..."
+                        className="pl-9 bg-white text-[#001f3f] border-slate-300"
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="border-slate-300 bg-white text-[#001f3f]"
+                      onClick={async () => {
+                        const text = all.map((vn) => `#${vn}`).join(", ")
+                        try {
+                          await navigator.clipboard.writeText(text)
+                          toast.success(`Copied ${all.length} voucher #'s`)
+                        } catch {
+                          toast.error("Could not copy to the clipboard")
+                        }
+                      }}
+                    >
+                      <Copy className="w-4 h-4 mr-1.5" />
+                      Copy all
+                    </Button>
+                  </div>
+
+                  <div className="min-h-0 flex-1 overflow-y-auto rounded-md border border-slate-200 bg-slate-50/60 p-3">
+                    {shown.length === 0 ? (
+                      <p className="py-6 text-center text-sm text-slate-500">
+                        No voucher # in this release matches &ldquo;{voucherListFilter.trim()}&rdquo;.
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {shown.map(({ vn, idx }) => {
+                          const hit = Boolean(pageQ) && normalizeVoucherNo(vn).includes(pageQ)
+                          return (
+                            <div
+                              key={`${vn}-${idx}`}
+                              className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-sm font-semibold ${
+                                hit
+                                  ? "border-amber-400 bg-amber-100 text-amber-900"
+                                  : "border-sky-200 bg-white text-sky-800"
+                              }`}
+                            >
+                              <span className="w-6 shrink-0 text-right text-[10px] font-normal text-slate-400">
+                                {idx + 1}.
+                              </span>
+                              <span className="truncate">#{vn}</span>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-slate-500">
+                      {fq ? `Showing ${shown.length} of ${all.length}` : `${all.length} total`}
+                      {pageQ && all.some((vn) => normalizeVoucherNo(vn).includes(pageQ))
+                        ? " · highlighted = matches your search"
+                        : ""}
+                    </p>
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="bg-[#001f3f] text-white hover:bg-[#00326a]"
+                      onClick={() => {
+                        const rel = voucherListRelease
+                        setVoucherListRelease(null)
+                        setVoucherListFilter("")
+                        // let this dialog close before the details dialog opens
+                        window.setTimeout(() => setSelectedRelease(rel), 60)
+                      }}
+                    >
+                      <Eye className="w-4 h-4 mr-1.5" />
+                      Open release
+                    </Button>
+                  </div>
+                </>
+              )
+            })()}
+        </DialogContent>
+      </Dialog>
 
       {/* Release Details Modal (matching screenshot layout) */}
       <Dialog open={Boolean(selectedRelease)} onOpenChange={(o) => !o && setSelectedRelease(null)}>

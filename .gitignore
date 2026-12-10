@@ -27,3 +27,8 @@ yarn-error.log*
 next-env.d.ts
 .DS_Store
 *.csv
+
+# sample commission slips (real client data) - keep local only
+/public/non-vat.jpeg
+/public/vat w invoice.jpeg
+/public/vat without invoice.jpeg
