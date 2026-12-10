@@ -375,7 +375,8 @@ export function VoucherBondpaperDocument({
   const isDenseLayout = totalAttachments >= 4
   const attachmentsMaxTotalHeight = isDenseLayout ? 575 : 515
   const sectionGap = isDenseLayout ? 6 : 10
-  const sectionHeaderAndPad = isDenseLayout ? 22 : 28
+  // Attachments are drawn bare (no label or box), so they get the full section height
+  const sectionHeaderAndPad = 0
 
   const { headerSectionMaxH, voucherSectionMaxH } = (() => {
     if (hasHeader && hasVoucher) {
@@ -912,26 +913,10 @@ export function VoucherBondpaperDocument({
                 style={{
                   width: "100%",
                   maxHeight: headerSectionMaxH,
-                  border: "1px solid #cbd5e1",
-                  borderRadius: 6,
-                  backgroundColor: "#f8fafc",
-                  padding: isDenseLayout ? "4px 8px" : "6px 10px",
                   boxSizing: "border-box",
                   overflow: "hidden",
                 }}
               >
-                <div
-                  style={{
-                    fontSize: isDenseLayout ? 7.5 : 8.5,
-                    fontWeight: 700,
-                    color: "#64748b",
-                    letterSpacing: "0.6px",
-                    marginBottom: isDenseLayout ? 3 : 4,
-                    textTransform: "uppercase",
-                  }}
-                >
-                  Supporting Header Document{headerUrls.length > 1 ? `s (${headerUrls.length})` : ""}
-                </div>
                 <div
                   style={{
                     width: "100%",
@@ -961,7 +946,7 @@ export function VoucherBondpaperDocument({
                         data-voucher-attachment="header"
                         crossOrigin="anonymous"
                         style={{
-                          maxWidth: "98%",
+                          maxWidth: "100%",
                           maxHeight: headerPerItemMaxH,
                           width: "auto",
                           height: "auto",
@@ -979,26 +964,10 @@ export function VoucherBondpaperDocument({
                 style={{
                   width: "100%",
                   maxHeight: voucherSectionMaxH,
-                  border: "1px solid #cbd5e1",
-                  borderRadius: 6,
-                  backgroundColor: "#f8fafc",
-                  padding: isDenseLayout ? "4px 8px" : "6px 10px",
                   boxSizing: "border-box",
                   overflow: "hidden",
                 }}
               >
-                <div
-                  style={{
-                    fontSize: isDenseLayout ? 7.5 : 8.5,
-                    fontWeight: 700,
-                    color: "#64748b",
-                    letterSpacing: "0.6px",
-                    marginBottom: isDenseLayout ? 3 : 4,
-                    textTransform: "uppercase",
-                  }}
-                >
-                  Official Voucher Attachment{voucherUrls.length > 1 ? `s (${voucherUrls.length})` : ""}
-                </div>
                 <div
                   style={{
                     width: "100%",
@@ -1028,7 +997,7 @@ export function VoucherBondpaperDocument({
                         data-voucher-attachment="voucher"
                         crossOrigin="anonymous"
                         style={{
-                          maxWidth: "98%",
+                          maxWidth: "100%",
                           maxHeight: voucherPerItemMaxH,
                           width: "auto",
                           height: "auto",
