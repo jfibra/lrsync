@@ -154,7 +154,14 @@ export function ConvertReportToVouchersModal({
     const el = document.getElementById("convert-report-voucher-render")
     if (!el) return null
 
-    const { blob } = await generateVoucherBondpaperPdf(el)
+    // No PDF (made later on View) rather than one with a blank attachment
+    let blob: Blob
+    try {
+      ;({ blob } = await generateVoucherBondpaperPdf(el))
+    } catch (err) {
+      console.error(`Slip PDF for Voucher #${voucher.voucher_number} could not be made:`, err)
+      return null
+    }
     const presignedRes = await fetch("/api/get-s3-upload-url", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

@@ -700,17 +700,28 @@ export function CreateCommissionVoucherModal({
       const voucherImgUrl = serializeVoucherAttachmentUrls(voucherImgUrls)
       const headerImgUrl = serializeVoucherAttachmentUrls(headerImgUrls)
 
-      // 2. Generate the A4 Bondpaper PDF and upload it to S3 as the voucher's PDF attachment
-      let generatedPdfUrl: string | null = null
-      const docEl = document.getElementById("create-voucher-bondpaper-hidden")
-      if (docEl) {
-        const { blob } = await generateVoucherBondpaperPdf(docEl)
-        generatedPdfUrl = await uploadBlobToS3(
-          blob,
-          `Commission_Voucher_${voucherNumber}.pdf`,
-          "application/pdf"
-        )
+      // 2. Generate the A4 Bondpaper PDF and upload it to S3 as the voucher's PDF attachment.
+      // If it can't be made (e.g. an attachment image didn't load), the voucher still saves with
+      // no PDF, and View makes the PDF later — better than storing a slip with a blank attachment.
+      const pdfFailures: string[] = []
+      const makeSlipPdf = async (elementId: string, fileName: string, label: string) => {
+        const el = document.getElementById(elementId)
+        if (!el) return null
+        try {
+          const { blob } = await generateVoucherBondpaperPdf(el)
+          return await uploadBlobToS3(blob, fileName, "application/pdf")
+        } catch (err) {
+          console.error(`Slip PDF for ${label} could not be made:`, err)
+          pdfFailures.push(label)
+          return null
+        }
       }
+
+      const generatedPdfUrl = await makeSlipPdf(
+        "create-voucher-bondpaper-hidden",
+        `Commission_Voucher_${voucherNumber}.pdf`,
+        `#${voucherNumber.trim()}`
+      )
 
       const attachmentsList = [...extraAttachments].filter(Boolean) as string[]
 
@@ -800,16 +811,11 @@ export function CreateCommissionVoucherModal({
 
       // Create linked Team Leader voucher if enabled (create mode)
       if (!isEditMode && includeTlShare && tlName.trim() && tlCalculations.total > 0 && parentVoucherId) {
-        let tlPdfUrl: string | null = null
-        const tlEl = document.getElementById("create-voucher-tl-hidden")
-        if (tlEl) {
-          const { blob } = await generateVoucherBondpaperPdf(tlEl)
-          tlPdfUrl = await uploadBlobToS3(
-            blob,
-            `Commission_Voucher_${voucherNumber.trim()}-TL.pdf`,
-            "application/pdf"
-          )
-        }
+        const tlPdfUrl = await makeSlipPdf(
+          "create-voucher-tl-hidden",
+          `Commission_Voucher_${voucherNumber.trim()}-TL.pdf`,
+          `#${voucherNumber.trim()}-TL`
+        )
         await supabase.from("commission_vouchers").insert([
           {
             ...effectivePayload,
@@ -835,16 +841,11 @@ export function CreateCommissionVoucherModal({
 
       // Create linked Unit Manager voucher if enabled (create mode)
       if (!isEditMode && includeUmShare && umName.trim() && umCalculations.total > 0 && parentVoucherId) {
-        let umPdfUrl: string | null = null
-        const umEl = document.getElementById("create-voucher-um-hidden")
-        if (umEl) {
-          const { blob } = await generateVoucherBondpaperPdf(umEl)
-          umPdfUrl = await uploadBlobToS3(
-            blob,
-            `Commission_Voucher_${voucherNumber.trim()}-UM.pdf`,
-            "application/pdf"
-          )
-        }
+        const umPdfUrl = await makeSlipPdf(
+          "create-voucher-um-hidden",
+          `Commission_Voucher_${voucherNumber.trim()}-UM.pdf`,
+          `#${voucherNumber.trim()}-UM`
+        )
         await supabase.from("commission_vouchers").insert([
           {
             ...effectivePayload,
@@ -888,7 +889,11 @@ export function CreateCommissionVoucherModal({
       }
 
       alert(
-        `Commission Voucher #${voucherNumber} ${isEditMode ? "updated" : "saved"} with generated PDF attachment!`
+        pdfFailures.length > 0
+          ? `Commission Voucher #${voucherNumber} ${isEditMode ? "updated" : "saved"}, but the Slip PDF for ` +
+              `${pdfFailures.join(", ")} could not be made because an attachment image did not load. ` +
+              `It will be made automatically the next time the voucher is opened with View.`
+          : `Commission Voucher #${voucherNumber} ${isEditMode ? "updated" : "saved"} with generated PDF attachment!`
       )
       onOpenChange(false)
       onVoucherSaved()

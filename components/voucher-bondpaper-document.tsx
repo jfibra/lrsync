@@ -99,20 +99,149 @@ async function waitForImages(root: HTMLElement, timeoutMs = 10000): Promise<void
   )
 }
 
+/** Thrown when a voucher/header attachment image can't be loaded, so no blank Slip PDF is saved. */
+export class VoucherPdfImageError extends Error {
+  constructor(count: number) {
+    super(
+      `${count === 1 ? "A voucher attachment image" : `${count} voucher attachment images`} could not be loaded, ` +
+        "so the Slip PDF was not made. Check your connection and try again."
+    )
+    this.name = "VoucherPdfImageError"
+  }
+}
+
+const ATTACHMENT_IMG_SELECTOR = "img[data-voucher-attachment]"
+const ATTACHMENT_FETCH_TIMEOUT_MS = 60_000
+/** Attachments bigger than this (bytes) are re-encoded to a smaller JPEG before capture. */
+const ATTACHMENT_REENCODE_OVER_BYTES = 1_500_000
+
+/**
+ * Download an attachment image for the PDF capture.
+ *
+ * S3 answers plain (non-CORS) image requests without `Vary: Origin` or CORS headers. When an
+ * ordinary <img> (e.g. the edit form's thumbnail) loaded the same URL first, the browser can
+ * reuse that cached copy for the slip's CORS request, which then fails and the attachment
+ * renders blank. So try the cache first and, if that fails, fetch straight from the network.
+ */
+async function fetchAttachmentBlob(url: string): Promise<Blob> {
+  let lastError: unknown = null
+  for (const cache of ["default", "reload"] as RequestCache[]) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), ATTACHMENT_FETCH_TIMEOUT_MS)
+    try {
+      const res = await fetch(url, { mode: "cors", cache, signal: controller.signal })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      return await res.blob()
+    } catch (err) {
+      lastError = err
+      if (controller.signal.aborted) break // timed out: a second full download won't help
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Attachment download failed")
+}
+
+/** Same-origin object URL for the image, shrunk to a JPEG when it is very large (8 MB+ PNG scans). */
+async function toCaptureObjectUrl(blob: Blob): Promise<string> {
+  if (blob.size <= ATTACHMENT_REENCODE_OVER_BYTES || typeof createImageBitmap !== "function") {
+    return URL.createObjectURL(blob)
+  }
+  try {
+    const bitmap = await createImageBitmap(blob)
+    const longest = Math.max(bitmap.width, bitmap.height) || 1
+    const ratio = Math.min(1, MAX_ATTACHMENT_IMAGE_DIMENSION / longest)
+    const width = Math.max(1, Math.round(bitmap.width * ratio))
+    const height = Math.max(1, Math.round(bitmap.height * ratio))
+    const canvas = document.createElement("canvas")
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext("2d")
+    if (!ctx) {
+      bitmap.close()
+      return URL.createObjectURL(blob)
+    }
+    ctx.fillStyle = "#ffffff"
+    ctx.fillRect(0, 0, width, height)
+    ctx.drawImage(bitmap, 0, 0, width, height)
+    bitmap.close()
+    const jpeg = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9))
+    return URL.createObjectURL(jpeg || blob)
+  } catch {
+    return URL.createObjectURL(blob)
+  }
+}
+
+/**
+ * Point every attachment <img> in `root` at a local copy of its image for the capture.
+ * Returns a function that puts the original URLs back. Throws VoucherPdfImageError if any
+ * attachment can't be downloaded.
+ */
+async function swapInLocalAttachmentImages(root: HTMLElement): Promise<() => void> {
+  const imgs = Array.from(root.querySelectorAll<HTMLImageElement>(ATTACHMENT_IMG_SELECTOR))
+  const jobs = new Map<string, Promise<string>>()
+  const swaps: { img: HTMLImageElement; original: string }[] = []
+  const objectUrls = new Set<string>()
+  let failed = 0
+
+  await Promise.all(
+    imgs.map(async (img) => {
+      const original = img.getAttribute("src") || ""
+      if (!/^https?:\/\//i.test(original)) return
+      let job = jobs.get(original)
+      if (!job) {
+        job = fetchAttachmentBlob(original).then(toCaptureObjectUrl)
+        jobs.set(original, job)
+      }
+      try {
+        const objectUrl = await job
+        objectUrls.add(objectUrl)
+        swaps.push({ img, original })
+        img.src = objectUrl
+      } catch (err) {
+        console.error("Voucher attachment image failed to download:", original, err)
+        failed++
+      }
+    })
+  )
+
+  const restore = () => {
+    swaps.forEach(({ img, original }) => img.setAttribute("src", original))
+    objectUrls.forEach((u) => URL.revokeObjectURL(u))
+  }
+  if (failed > 0) {
+    restore()
+    throw new VoucherPdfImageError(failed)
+  }
+  return restore
+}
+
 export async function generateVoucherBondpaperPdf(element: HTMLElement): Promise<{
   pdf: jsPDF
   blob: Blob
 }> {
-  await waitForImages(element)
+  const restoreImages = await swapInLocalAttachmentImages(element)
+  let canvas: HTMLCanvasElement
+  try {
+    await waitForImages(element)
 
-  const canvas = await html2canvas(element, {
-    scale: 2,
-    useCORS: true,
-    allowTaint: true,
-    backgroundColor: "#ffffff",
-    logging: false,
-    imageTimeout: 15000,
-  })
+    // Never save a slip whose attachment didn't render (it would show an empty box)
+    const broken = Array.from(
+      element.querySelectorAll<HTMLImageElement>(ATTACHMENT_IMG_SELECTOR)
+    ).filter((img) => !img.complete || img.naturalWidth === 0)
+    if (broken.length > 0) throw new VoucherPdfImageError(broken.length)
+
+    canvas = await html2canvas(element, {
+      scale: 2,
+      useCORS: true,
+      allowTaint: true,
+      backgroundColor: "#ffffff",
+      logging: false,
+      imageTimeout: 15000,
+    })
+  } finally {
+    restoreImages()
+  }
 
   const imgData = canvas.toDataURL("image/jpeg", VOUCHER_PDF_JPEG_QUALITY)
   const pdf = new jsPDF({
@@ -829,6 +958,7 @@ export function VoucherBondpaperDocument({
                       <img
                         src={url}
                         alt={`Attached Header ${idx + 1}`}
+                        data-voucher-attachment="header"
                         crossOrigin="anonymous"
                         style={{
                           maxWidth: "98%",
@@ -895,6 +1025,7 @@ export function VoucherBondpaperDocument({
                       <img
                         src={url}
                         alt={`Attached Voucher ${idx + 1}`}
+                        data-voucher-attachment="voucher"
                         crossOrigin="anonymous"
                         style={{
                           maxWidth: "98%",
