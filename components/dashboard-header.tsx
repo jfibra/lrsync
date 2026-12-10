@@ -116,7 +116,7 @@ export function DashboardHeader() {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = React.useState(false)
   const [notifications, setNotifications] = useState<any[]>([])
   const [loadingNotifications, setLoadingNotifications] = useState(false)
-  // Notices addressed to this user (e.g. "your expense voucher was approved"); every role gets these.
+  // Notices addressed to this user (e.g. "your expense voucher was credited"); every role gets these.
   const [myNotices, setMyNotices] = useState<any[]>([])
   const [lastSeenNoticeId, setLastSeenNoticeId] = useState(0)
   // Last-seen id when the bell was opened, so notices stay marked "New" while the menu is open.
@@ -718,7 +718,7 @@ export function DashboardHeader() {
                             <>
                               <span className="font-semibold text-xs text-emerald-800 flex items-center gap-1.5">
                                 {notif.action === "expense_approval_notice"
-                                  ? "Expense Approved"
+                                  ? "Expense Credited"
                                   : notif.action.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase())}
                                 <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
                                   {isNew ? "New" : "For you"}
@@ -739,7 +739,9 @@ export function DashboardHeader() {
                           ) : (
                             <>
                               <span className="font-semibold text-xs text-[#001f3f] flex items-center gap-1.5">
-                                {notif.action.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase())}
+                                {notif.action === "expense_approval_notice"
+                                  ? "Expense Credited Notice"
+                                  : notif.action.replace(/_/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase())}
                                 {notif.action === "cheque_deposited" && (
                                   <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-800">
                                     Review

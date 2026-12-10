@@ -51,7 +51,7 @@ async function authHeaders(): Promise<Record<string, string>> {
   return session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}
 }
 
-/** Who was already sent an approval notice, by voucher id and by itemized request id. */
+/** Who was already sent a credited notice, by voucher id and by itemized request id. */
 export async function fetchApprovalNoticeLog(): Promise<ApprovalNoticeLog> {
   const res = await fetch("/api/expense-approval-notice", { headers: await authHeaders(), cache: "no-store" })
   const data = await res.json().catch(() => ({}))
@@ -105,7 +105,7 @@ interface ExpenseApprovalNoticeDialogProps {
 }
 
 /**
- * Sends the "your expense was approved" notice (email + bell notification) to whoever created the
+ * Sends the "your expense was credited" notice (email + bell notification) to whoever created the
  * voucher or itemized request. Used on both tabs of the Expense Request page.
  */
 export function ExpenseApprovalNoticeDialog({ target, lastNotice, onClose, onSent }: ExpenseApprovalNoticeDialogProps) {
@@ -156,10 +156,10 @@ export function ExpenseApprovalNoticeDialog({ target, lastNotice, onClose, onSen
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-[#001f3f]">
             <BellRing className="h-5 w-5 text-emerald-600" />
-            Notify requester: approved
+            Notify requester: credited
           </DialogTitle>
           <DialogDescription>
-            Sends an email and an LR Accounting notification telling them this was approved.
+            Sends an email and an LR Accounting notification telling them this was credited.
           </DialogDescription>
         </DialogHeader>
 

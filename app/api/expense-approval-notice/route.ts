@@ -19,7 +19,7 @@ export const dynamic = "force-dynamic"
 
 /**
  * Tells the person who created an approved expense voucher (or approved itemized expense
- * requests) that it was approved: an email from the sender's mailbox plus a notification in
+ * requests) that it was credited: an email from the sender's mailbox plus a notification in
  * their LR Accounting bell.
  *
  * POST { invoiceId } or { requestIds: string[] }, optional { message }.
@@ -316,7 +316,7 @@ export async function POST(request: NextRequest) {
       const { error: notifyError } = await admin.from("notifications").insert([
         {
           action: EXPENSE_APPROVAL_NOTICE_ACTION,
-          description: `Approval notice for ${what} (${formatPeso(group.total)}) sent to ${recipient.name}${
+          description: `Credited notice for ${what} (${formatPeso(group.total)}) sent to ${recipient.name}${
             recipient.email ? ` <${recipient.email}>` : ""
           }${emailSent ? "" : " (in-app only; email not sent)"}`,
           user_uuid: sender.authUser.id,

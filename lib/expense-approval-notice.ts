@@ -1,5 +1,5 @@
 /**
- * Builds the "your expense was approved" notice that goes to the person who created an expense
+ * Builds the "your expense was credited" notice that goes to the person who created an expense
  * voucher or itemized expense request: the email (subject, HTML, text) and the short line shown in
  * their notification bell. No I/O here; the API route loads the records and sends.
  */
@@ -74,12 +74,12 @@ export function approvalNoticeLinkPath(input: Pick<ApprovalNoticeInput, "kind" |
 function subjectFor(input: ApprovalNoticeInput): string {
   const amount = formatPeso(input.total)
   if (input.kind === "voucher" && input.voucherNumber) {
-    return `[Approved] Expense Voucher #${input.voucherNumber} - ${amount}`
+    return `[Credited] Expense Voucher #${input.voucherNumber} - ${amount}`
   }
   if (input.lines.length === 1) {
-    return `[Approved] Expense Request: ${input.lines[0].name} - ${amount}`
+    return `[Credited] Expense Request: ${input.lines[0].name} - ${amount}`
   }
-  return `[Approved] ${input.lines.length} Expense Requests - ${amount}`
+  return `[Credited] ${input.lines.length} Expense Requests - ${amount}`
 }
 
 /** One sentence for the bell, written to the recipient. */
@@ -92,11 +92,13 @@ export function approvalNoticeText(input: ApprovalNoticeInput): string {
       ? `Your expense request "${input.lines[0].name}" (${amount})${input.voucherNumber ? ` on voucher #${input.voucherNumber}` : ""}`
       : `Your ${input.lines.length} expense requests (${amount})${input.voucherNumber ? ` on voucher #${input.voucherNumber}` : ""}`
   const plural = input.kind === "items" && input.lines.length > 1
+  // Sir Anthony still approved it; only the notice itself says "credited".
   const by = input.approvedByName ? ` by ${input.approvedByName}` : ""
   const when = input.approvedAt ? ` on ${formatManilaDate(input.approvedAt, false)}` : ""
+  const approved = by || when ? ` Approved${by}${when}.` : ""
   const converted =
     input.status === "converted" ? (plural ? " They have been recorded as a purchase." : " It has been recorded as a purchase.") : ""
-  return `${what} ${plural ? "have" : "has"} been approved${by}${when}.${converted}`
+  return `${what} ${plural ? "have" : "has"} been credited.${approved}${converted}`
 }
 
 export function buildApprovalNoticeEmail(input: ApprovalNoticeInput): { subject: string; html: string; text: string } {
@@ -104,7 +106,7 @@ export function buildApprovalNoticeEmail(input: ApprovalNoticeInput): { subject:
   const link = `${input.origin.replace(/\/$/, "")}${approvalNoticeLinkPath(input)}`
   const sentence = approvalNoticeText(input)
   const approvedAt = formatManilaDate(input.approvedAt)
-  const statusLabel = input.status === "converted" ? "Approved &amp; recorded as a purchase" : "Approved"
+  const statusLabel = input.status === "converted" ? "Credited &amp; recorded as a purchase" : "Credited"
 
   const rows: Array<[string, string]> = []
   if (input.voucherNumber) rows.push(["Voucher Number", `#${escapeHtml(input.voucherNumber)}`])
@@ -156,7 +158,7 @@ export function buildApprovalNoticeEmail(input: ApprovalNoticeInput): { subject:
         <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px; color: #a7f3d0; font-weight: 700; margin-bottom: 6px;">
           ${escapeHtml(input.companyName || "LEUTERIO REALTY & BROKERAGE")}
         </div>
-        <h1 style="margin: 0; font-size: 24px; font-weight: 800;">EXPENSE APPROVED</h1>
+        <h1 style="margin: 0; font-size: 24px; font-weight: 800;">EXPENSE CREDITED</h1>
         <p style="margin: 6px 0 0 0; font-size: 14px; color: #d1fae5;">
           ${input.voucherNumber ? `Voucher #<strong>${escapeHtml(input.voucherNumber)}</strong> &bull; ` : ""}${escapeHtml(formatPeso(input.total))}
         </p>
@@ -181,7 +183,7 @@ export function buildApprovalNoticeEmail(input: ApprovalNoticeInput): { subject:
         ${
           input.lines.length > 0
             ? `<h3 style="margin: 0 0 12px 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.8px; color: #475569;">
-          Approved Items (${input.lines.length})
+          Credited Items (${input.lines.length})
         </h3>
         <table style="width: 100%; border-collapse: collapse; border: 1px solid #e2e8f0; margin-bottom: 28px;">
           <thead>
@@ -202,7 +204,7 @@ export function buildApprovalNoticeEmail(input: ApprovalNoticeInput): { subject:
         </div>
       </div>
       <div style="background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 16px 32px; text-align: center; font-size: 12px; color: #94a3b8;">
-        Sent by ${escapeHtml(input.senderName)} via LR Accounting &bull; Expense Approval Notice
+        Sent by ${escapeHtml(input.senderName)} via LR Accounting &bull; Expense Credit Notice
       </div>
     </div>
   </body>

@@ -1183,7 +1183,7 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
                                               new Date(noticeLog.requests[req.id].sent_at),
                                               "MMM dd, yyyy h:mm a"
                                             )}. Click to notify again.`
-                                          : `Email ${req.user_full_name || "the requester"} and notify them in LR Accounting that this was approved`
+                                          : `Email ${req.user_full_name || "the requester"} and notify them in LR Accounting that this was credited`
                                       }
                                     >
                                       {noticeLog.requests[req.id] ? (
@@ -1463,7 +1463,7 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
                                         ? "h-8 text-xs border-emerald-300 text-emerald-700 bg-emerald-50 hover:bg-emerald-100"
                                         : "h-8 text-xs border-emerald-500 text-emerald-700 bg-white hover:bg-emerald-50 font-semibold"
                                     }
-                                    title={`Email ${inv.requested_by_name || "the requester"} and notify them in LR Accounting that this voucher was approved`}
+                                    title={`Email ${inv.requested_by_name || "the requester"} and notify them in LR Accounting that this voucher was credited`}
                                   >
                                     <BellRing className="w-3.5 h-3.5 mr-1" />
                                     {noticeLog.invoices[inv.id] ? "Notify Again" : "Notify Requester"}
