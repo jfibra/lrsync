@@ -122,3 +122,21 @@ export function giveUpColumns(attempts: number): Record<string, unknown> {
     unreadable_reason: `The AI could not finish reading this file after ${attempts} tries.`,
   }
 }
+
+/**
+ * Inserts a new reader row. `source_folder` (scripts/47) is dropped and the insert retried when
+ * that column does not exist yet, so uploads keep working before the script is run.
+ */
+export async function insertReaderRow(
+  db: SupabaseClient,
+  table: string,
+  row: Record<string, unknown>
+): Promise<{ id: string | null; error: { code?: string; message: string } | null }> {
+  const run = (values: Record<string, unknown>) => db.from(table).insert(values).select("id").single()
+  let { data, error } = await run(row)
+  if (error && "source_folder" in row && (error.code === "42703" || error.code === "PGRST204")) {
+    const { source_folder: _dropped, ...rest } = row
+    ;({ data, error } = await run(rest))
+  }
+  return { id: (data as { id?: string } | null)?.id ?? null, error }
+}

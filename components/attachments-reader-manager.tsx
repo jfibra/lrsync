@@ -18,6 +18,9 @@ import {
   uploadReaderFile,
   type ReaderFileKind,
   type ReaderSourceFile,
+  collectDroppedFiles,
+  shortFolderLabel,
+  type ReaderPick,
 } from "@/lib/attachment-reader"
 import type { AttachmentKeyField, AttachmentReading } from "@/lib/attachment-reading"
 import { manualSaleColumns, type LrSaleCandidate, type SaleMatchResult, type SaleMatchStatus } from "@/lib/attachment-sale-match"
@@ -28,6 +31,7 @@ import {
   MAX_AI_ATTEMPTS,
   readingSaveStatuses,
   writeReaderColumns,
+  insertReaderRow,
 } from "@/lib/reader-review"
 import {
   applyVerifyFilter,
@@ -36,6 +40,8 @@ import {
   ReviewTag,
   saveVerification,
   useReviewColumns,
+  useColumnReady,
+  SetupScriptBanner,
   type ReviewFields,
   type VerifyFilter,
 } from "@/components/reader-review"
@@ -66,6 +72,7 @@ import {
   ExternalLink,
   FileArchive,
   FileText,
+  FolderOpen,
   Image as ImageIcon,
   Link2,
   Link2Off,
@@ -108,6 +115,8 @@ interface ReadingRow extends ReviewFields {
   batch_id: string
   file_name: string
   source_zip_name: string | null
+  // scripts/47; undefined until that script is run
+  source_folder?: string | null
   file_url: string
   mime_type: string | null
   file_kind: ReaderFileKind
@@ -256,6 +265,9 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   // Whether scripts/46 (Unreadable status + Verified tag) has been run
   const { reviewColumns, probeReviewColumns } = useReviewColumns(TABLE)
   const reviewReady = reviewColumns === "ready"
+  // Whether scripts/47 (folder each file was uploaded from) has been run
+  const { state: folderColumn, probe: probeFolderColumn } = useColumnReady(TABLE, "source_folder")
+  const folderReady = folderColumn === "ready"
   const [verifyFilter, setVerifyFilter] = useState<VerifyFilter>("all")
   const [verifyingId, setVerifyingId] = useState<string | null>(null)
   const fetchSeqRef = useRef(0)
@@ -265,9 +277,12 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   const [expanding, setExpanding] = useState(false)
   const [dragActive, setDragActive] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
   const pendingRef = useRef<QueueItem[]>([])
   const activeWorkersRef = useRef(0)
-  const batchStatsRef = useRef<Record<string, { total: number; done: number; failed: number; unreadable: number }>>({})
+  const batchStatsRef = useRef<
+    Record<string, { total: number; done: number; failed: number; unreadable: number; folders: string[] }>
+  >({})
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // ----- Row actions -----
@@ -344,6 +359,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
           [
             "file_name",
             "source_zip_name",
+            ...(folderReady ? ["source_folder"] : []),
             "document_type",
             "buyer_name",
             "developer_name",
@@ -370,7 +386,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
       if (reviewReady) q = applyVerifyFilter(q, verifyFilter)
       return q
     },
-    [debouncedSearch, docTypeFilter, statusFilter, saleFilter, saleReady, reviewReady, verifyFilter]
+    [debouncedSearch, docTypeFilter, statusFilter, saleFilter, saleReady, reviewReady, verifyFilter, folderReady]
   )
 
   const fetchRecords = useCallback(async () => {
@@ -508,7 +524,14 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
         user_name: p.full_name || p.first_name || p.email || p.id,
         user_email: p.email || u?.email || "",
         description: `Attachments Reader: uploaded ${stats.total} file(s) (${read} read by AI, ${stats.unreadable} unreadable, ${stats.failed} failed).`,
-        meta: JSON.stringify({ batch_id: batchId, total: stats.total, read, unreadable: stats.unreadable, failed: stats.failed }),
+        meta: JSON.stringify({
+          batch_id: batchId,
+          total: stats.total,
+          read,
+          unreadable: stats.unreadable,
+          failed: stats.failed,
+          folders: stats.folders,
+        }),
       })
     }
   }, [])
@@ -527,28 +550,25 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
         const fileUrl = await uploadReaderFile(prepared)
 
         const p = profileRef.current
-        const { data: inserted, error: insertError } = await supabase
-          .from(TABLE)
-          .insert({
-            batch_id: job.batchId,
-            file_name: file.name,
-            source_zip_name: sourceZip,
-            file_url: fileUrl,
-            mime_type: prepared.uploadMime,
-            file_kind: prepared.fileKind,
-            original_size_bytes: prepared.originalSize,
-            stored_size_bytes: prepared.storedSize,
-            page_count: prepared.pageCount,
-            status: "processing",
-            uploaded_by: p?.id || null,
-            uploaded_by_name: p?.full_name || [p?.first_name, p?.last_name].filter(Boolean).join(" ") || p?.email || null,
-            uploaded_by_role: p?.role || role,
-            assigned_area: p?.assigned_area || null,
-          })
-          .select("id")
-          .single()
-        if (insertError) throw insertError
-        recordId = inserted.id as string
+        const { id: insertedId, error: insertError } = await insertReaderRow(supabase, TABLE, {
+          batch_id: job.batchId,
+          file_name: file.name,
+          source_zip_name: sourceZip,
+          source_folder: job.source.sourceFolder,
+          file_url: fileUrl,
+          mime_type: prepared.uploadMime,
+          file_kind: prepared.fileKind,
+          original_size_bytes: prepared.originalSize,
+          stored_size_bytes: prepared.storedSize,
+          page_count: prepared.pageCount,
+          status: "processing",
+          uploaded_by: p?.id || null,
+          uploaded_by_name: p?.full_name || [p?.first_name, p?.last_name].filter(Boolean).join(" ") || p?.email || null,
+          uploaded_by_role: p?.role || role,
+          assigned_area: p?.assigned_area || null,
+        })
+        if (insertError || !insertedId) throw insertError || new Error("Could not save the file record")
+        recordId = insertedId
         scheduleRefresh()
 
         updateItem(job.key, { status: "reading" })
@@ -619,15 +639,19 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   }, [processJob, finishBatchIfComplete, scheduleRefresh])
 
   const handleFiles = useCallback(
-    async (list: FileList | File[] | null) => {
-      if (!list || list.length === 0) return
+    async (list: FileList | (File | ReaderPick)[] | null) => {
+      if (!list || list.length === 0) {
+        setExpanding(false)
+        return
+      }
       if (tableMissing) {
+        setExpanding(false)
         toast.error("The attachments table is not set up yet. Run the database script first.")
         return
       }
       setExpanding(true)
       try {
-        const { files, skipped } = await expandReaderSelection(Array.from(list))
+        const { files, skipped } = await expandReaderSelection(Array.from(list as ArrayLike<File | ReaderPick>))
         if (skipped.length > 0) {
           const preview = skipped.slice(0, 3).join("; ")
           toast.warning(`Skipped ${skipped.length} file(s): ${preview}${skipped.length > 3 ? "; …" : ""}`)
@@ -650,7 +674,10 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
           status: "queued",
           originalSize: source.file.size,
         }))
-        batchStatsRef.current[batchId] = { total: jobs.length, done: 0, failed: 0, unreadable: 0 }
+        const folders = Array.from(
+          new Set(accepted.map((f) => f.sourceFolder).filter((f): f is string => Boolean(f)))
+        ).slice(0, 50)
+        batchStatsRef.current[batchId] = { total: jobs.length, done: 0, failed: 0, unreadable: 0, folders }
         setQueue((prev) => [...prev, ...jobs])
         pendingRef.current.push(...jobs)
         toast.info(`Processing ${jobs.length} file${jobs.length === 1 ? "" : "s"}…`)
@@ -661,6 +688,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
       } finally {
         setExpanding(false)
         if (fileInputRef.current) fileInputRef.current.value = ""
+        if (folderInputRef.current) folderInputRef.current.value = ""
       }
     },
     [pump, tableMissing]
@@ -673,7 +701,13 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
       // Batch still running: move this file from "failed" back to pending
       stats.failed = Math.max(0, stats.failed - 1)
     } else {
-      batchStatsRef.current[item.batchId] = { total: 1, done: 0, failed: 0, unreadable: 0 }
+      batchStatsRef.current[item.batchId] = {
+        total: 1,
+        done: 0,
+        failed: 0,
+        unreadable: 0,
+        folders: item.source.sourceFolder ? [item.source.sourceFolder] : [],
+      }
     }
     const retry: QueueItem = { ...item, status: "queued", error: undefined }
     updateItem(item.key, { status: "queued", error: undefined })
@@ -1219,6 +1253,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
             recoverStuckRows()
             probeSaleColumns()
             probeReviewColumns()
+            probeFolderColumn()
           }}
           variant="outline"
           disabled={loading}
@@ -1242,6 +1277,14 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
       )}
 
       {!tableMissing && reviewColumns === "missing" && <ReviewSchemaBanner />}
+
+      {!tableMissing && folderColumn === "missing" && (
+        <SetupScriptBanner
+          title="Upload folders are not recorded yet"
+          script="scripts/47-add-source-folder-to-readers.sql"
+          detail="Each file will then show the folder it was uploaded from. (One script covers all three reader pages.)"
+        />
+      )}
 
       {tableMissing && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 flex gap-3">
@@ -1270,7 +1313,24 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
           onDrop={(e) => {
             e.preventDefault()
             setDragActive(false)
-            handleFiles(e.dataTransfer.files)
+            if (expanding) return
+            // Opens dropped folders too, keeping each file's folder path
+            const pending = collectDroppedFiles(e.dataTransfer)
+            setExpanding(true)
+            pending
+              .then((picks) => {
+                if (picks.length === 0) {
+                  setExpanding(false)
+                  toast.error("No files found in what was dropped.")
+                  return
+                }
+                return handleFiles(picks)
+              })
+              .catch((err) => {
+                console.error("Could not open the dropped files:", err)
+                setExpanding(false)
+                toast.error("Could not open what was dropped. Try Choose a folder instead.")
+              })
           }}
           onClick={() => !expanding && fileInputRef.current?.click()}
           className={`cursor-pointer rounded-xl border-2 border-dashed p-8 text-center transition-colors ${
@@ -1283,6 +1343,16 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
             multiple
             accept="image/*,application/pdf,.pdf,.zip,application/zip,application/x-zip-compressed,.heic,.heif"
             className="hidden"
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => handleFiles(e.target.files)}
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+            onClick={(e) => e.stopPropagation()}
             onChange={(e) => handleFiles(e.target.files)}
           />
           {expanding ? (
@@ -1293,10 +1363,44 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
           ) : (
             <div className="flex flex-col items-center gap-2">
               <UploadCloud className="h-10 w-10 text-indigo-600" />
-              <p className="text-base font-semibold text-slate-800">Drop images, PDFs or ZIP files here, or click to browse</p>
+              <p className="text-base font-semibold text-slate-800">
+                Drop images, PDFs, ZIPs or whole folders here, or click to browse
+              </p>
               <p className="text-xs text-slate-500">
                 Multiple files allowed · ZIPs are unzipped automatically · Images are compressed to JPEG and large PDFs
                 are optimized before upload · Each file is read by AI
+              </p>
+              <div className="flex flex-wrap justify-center gap-2 pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="bg-white"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    fileInputRef.current?.click()
+                  }}
+                >
+                  <FileText className="h-4 w-4 mr-1.5" />
+                  Choose files
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="bg-white"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    folderInputRef.current?.click()
+                  }}
+                >
+                  <FolderOpen className="h-4 w-4 mr-1.5" />
+                  Choose a folder
+                </Button>
+              </div>
+              <p className="text-xs text-slate-500">
+                To record which folder each file came from, use Choose a folder or drag the folder in. Files picked one
+                by one have no folder (the browser does not share it).
               </p>
             </div>
           )}
@@ -1347,11 +1451,21 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                         <span className="font-medium text-slate-800 truncate max-w-[22rem]" title={item.source.file.name}>
                           {item.source.file.name}
                         </span>
-                        {item.source.sourceZip && (
-                          <span className="inline-flex items-center gap-1 text-xs text-slate-500">
-                            <FileArchive className="h-3 w-3" />
-                            {item.source.sourceZip}
+                        {item.source.sourceFolder ? (
+                          <span
+                            className="inline-flex items-center gap-1 text-xs text-slate-500"
+                            title={item.source.sourceFolder}
+                          >
+                            <FolderOpen className="h-3 w-3" />
+                            {shortFolderLabel(item.source.sourceFolder, 60)}
                           </span>
+                        ) : (
+                          item.source.sourceZip && (
+                            <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+                              <FileArchive className="h-3 w-3" />
+                              {item.source.sourceZip}
+                            </span>
+                          )
                         )}
                       </div>
                       <div className="text-xs text-slate-500">
@@ -1643,11 +1757,21 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                             >
                               {row.file_name}
                             </div>
-                            {row.source_zip_name && (
-                              <div className="text-xs text-slate-500 flex items-center gap-1 truncate max-w-[14rem]">
-                                <FileArchive className="h-3 w-3 shrink-0" />
-                                {row.source_zip_name}
+                            {row.source_folder ? (
+                              <div
+                                className="text-xs text-slate-500 flex items-center gap-1 truncate max-w-[14rem]"
+                                title={`Folder: ${row.source_folder}`}
+                              >
+                                <FolderOpen className="h-3 w-3 shrink-0" />
+                                {shortFolderLabel(row.source_folder)}
                               </div>
+                            ) : (
+                              row.source_zip_name && (
+                                <div className="text-xs text-slate-500 flex items-center gap-1 truncate max-w-[14rem]">
+                                  <FileArchive className="h-3 w-3 shrink-0" />
+                                  {row.source_zip_name}
+                                </div>
+                              )
                             )}
                             <div className="text-xs text-slate-400">
                               {formatBytes(row.stored_size_bytes)}
@@ -2108,6 +2232,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                       {viewRow.original_size_bytes ? ` (original ${formatBytes(viewRow.original_size_bytes)})` : ""}
                       {viewRow.page_count && viewRow.file_kind === "pdf" ? ` · ${viewRow.page_count} page(s)` : ""}
                     </div>
+                    {viewRow.source_folder && <div className="break-all">Folder: {viewRow.source_folder}</div>}
                     {viewRow.source_zip_name && <div>From ZIP: {viewRow.source_zip_name}</div>}
                     {viewRow.analyzed_at && (
                       <div>

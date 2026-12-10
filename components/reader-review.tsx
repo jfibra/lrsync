@@ -242,3 +242,33 @@ export function ReviewPanel({
     </div>
   )
 }
+
+/** Whether `column` exists on `table` (e.g. source_folder from scripts/47). */
+export function useColumnReady(table: string, column: string) {
+  const [state, setState] = useState<"unknown" | "ready" | "missing">("unknown")
+  const probe = useCallback(async () => {
+    const { error } = await supabase.from(table).select(column).limit(1)
+    if (!error) setState("ready")
+    else if (error.code === "42703" || error.code === "PGRST204") setState("missing")
+  }, [table, column])
+  useEffect(() => {
+    probe()
+  }, [probe])
+  return { state, probe }
+}
+
+/** Banner asking to run a setup script (shown until its column exists). */
+export function SetupScriptBanner({ title, script, detail }: { title: string; script: string; detail: string }) {
+  return (
+    <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 flex gap-3">
+      <AlertCircle className="h-5 w-5 shrink-0 text-amber-600" />
+      <div>
+        <p className="font-semibold">{title}</p>
+        <p className="mt-0.5">
+          Run <code className="rounded bg-amber-100 px-1">{script}</code> in the Supabase SQL Editor, then click Refresh.{" "}
+          {detail}
+        </p>
+      </div>
+    </div>
+  )
+}

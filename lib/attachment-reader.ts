@@ -48,7 +48,21 @@ export type ReaderFileKind = "image" | "pdf"
 export interface ReaderSourceFile {
   file: File
   sourceZip: string | null
+  /**
+   * Folder the file came from, relative to what the user picked (e.g. "Old Received 2020/Deca").
+   * Known only for folder uploads / dropped folders and for folders inside ZIPs (shown as
+   * "batch.zip/OCT"). Browsers never reveal the full path on the computer.
+   */
+  sourceFolder: string | null
 }
+
+/** A picked file plus the folder it was in, when the browser tells us. */
+export interface ReaderPick {
+  file: File
+  folder: string | null
+}
+
+const MAX_FOLDER_CHARS = 500
 
 export interface PreparedReaderFile {
   uploadBlob: Blob
@@ -69,6 +83,29 @@ function extOf(name: string): string {
 
 function baseNameOf(path: string): string {
   return path.split(/[\\/]/).pop() || path
+}
+
+/** "A/B/file.png" -> "A/B"; "file.png" -> null */
+function folderOfPath(path: string | null | undefined): string | null {
+  if (!path) return null
+  const parts = path.split(/[\\/]/).filter(Boolean)
+  parts.pop()
+  return parts.length > 0 ? parts.join("/") : null
+}
+
+function joinFolders(...parts: (string | null | undefined)[]): string | null {
+  const joined = parts
+    .filter((p): p is string => Boolean(p && p.trim()))
+    .map((p) => p.replace(/^[\\/]+|[\\/]+$/g, ""))
+    .filter(Boolean)
+    .join("/")
+  return joined ? joined.slice(0, MAX_FOLDER_CHARS) : null
+}
+
+/** OS clutter that sits in folders (never worth reporting as "skipped"). */
+function isJunkFile(name: string): boolean {
+  const base = baseNameOf(name)
+  return !base || base.startsWith(".") || /^(thumbs\.db|desktop\.ini|ehthumbs\.db)$/i.test(base)
 }
 
 export function isZipFile(file: File): boolean {
@@ -110,16 +147,21 @@ function unzipAsync(data: Uint8Array): Promise<Unzipped> {
 /**
  * Turns the user's selection into a flat list of readable files.
  * ZIPs are unzipped (one nested ZIP level is supported); unsupported files are reported in `skipped`.
+ * Plain Files from a folder picker carry their folder in `webkitRelativePath`.
  */
 export async function expandReaderSelection(
-  input: File[],
+  input: (File | ReaderPick)[],
   parentZip: string | null = null,
   depth = 0
 ): Promise<{ files: ReaderSourceFile[]; skipped: string[] }> {
   const files: ReaderSourceFile[] = []
   const skipped: string[] = []
 
-  for (const file of input) {
+  for (const item of input) {
+    const pick: ReaderPick =
+      item instanceof File ? { file: item, folder: folderOfPath(item.webkitRelativePath) } : item
+    const { file } = pick
+    if (isJunkFile(file.name)) continue
     if (isZipFile(file)) {
       if (depth >= 2) {
         skipped.push(`${file.name} (ZIP nested too deep)`)
@@ -132,13 +174,17 @@ export async function expandReaderSelection(
       try {
         const entries = await unzipAsync(new Uint8Array(await file.arrayBuffer()))
         const zipLabel = parentZip ? `${parentZip} › ${file.name}` : file.name
-        const extracted: File[] = Object.entries(entries)
+        const extracted: ReaderPick[] = Object.entries(entries)
           .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
           .map(([path, bytes]) => {
             const base = baseNameOf(path)
             const ext = extOf(base)
             const type = ext === "pdf" ? "application/pdf" : ext === "zip" ? "application/zip" : IMAGE_EXT_MIME[ext] || ""
-            return new File([bytes as BlobPart], base, { type })
+            // Folder inside the ZIP, after the folder the ZIP itself was in: "Batch 3/batch.zip/OCT"
+            return {
+              file: new File([bytes as BlobPart], base, { type }),
+              folder: joinFolders(pick.folder, file.name, folderOfPath(path)),
+            }
           })
         if (extracted.length === 0) {
           skipped.push(`${file.name} (no images or PDFs inside)`)
@@ -163,10 +209,60 @@ export async function expandReaderSelection(
       skipped.push(`${file.name} (larger than ${Math.round(MAX_SOURCE_FILE_BYTES / 1024 / 1024)} MB)`)
       continue
     }
-    files.push({ file, sourceZip: parentZip })
+    files.push({ file, sourceZip: parentZip, sourceFolder: pick.folder ? pick.folder.slice(0, MAX_FOLDER_CHARS) : null })
   }
 
   return { files, skipped }
+}
+
+type FsEntry = {
+  isFile: boolean
+  isDirectory: boolean
+  name: string
+  fullPath: string
+  file?: (ok: (f: File) => void, fail: (e: unknown) => void) => void
+  createReader?: () => { readEntries: (ok: (e: FsEntry[]) => void, fail: (e: unknown) => void) => void }
+}
+
+async function walkEntry(entry: FsEntry, out: ReaderPick[]): Promise<void> {
+  if (entry.isFile && entry.file) {
+    const file = await new Promise<File>((resolve, reject) => entry.file!(resolve, reject))
+    out.push({ file, folder: folderOfPath(entry.fullPath) })
+    return
+  }
+  if (entry.isDirectory && entry.createReader) {
+    const reader = entry.createReader()
+    // readEntries returns the folder in chunks (about 100 at a time) until it returns none
+    for (;;) {
+      const batch = await new Promise<FsEntry[]>((resolve, reject) => reader.readEntries(resolve, reject))
+      if (batch.length === 0) break
+      for (const child of batch) await walkEntry(child, out)
+    }
+  }
+}
+
+/**
+ * Collects dropped files, opening any dropped folders (with their sub-folders) and keeping each
+ * file's folder path. Call it synchronously inside the drop handler.
+ */
+export function collectDroppedFiles(dataTransfer: DataTransfer): Promise<ReaderPick[]> {
+  const entries: FsEntry[] = []
+  const items = dataTransfer.items
+  if (items && items.length > 0 && typeof (items[0] as any).webkitGetAsEntry === "function") {
+    // Entries must be taken now: the drop data is cleared once the event handler returns
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].kind !== "file") continue
+      const entry = (items[i] as any).webkitGetAsEntry() as FsEntry | null
+      if (entry) entries.push(entry)
+    }
+  }
+  const plainFiles = Array.from(dataTransfer.files || [])
+  if (entries.length === 0) return Promise.resolve(plainFiles.map((file) => ({ file, folder: null })))
+  return (async () => {
+    const out: ReaderPick[] = []
+    for (const entry of entries) await walkEntry(entry, out)
+    return out
+  })()
 }
 
 export function blobToBase64(blob: Blob): Promise<string> {
@@ -459,4 +555,12 @@ export function formatBytes(bytes: number | null | undefined): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
   return `${(bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`
+}
+
+/** Short label for a long folder path: keeps the last two folders ("…/2020/OCT"). */
+export function shortFolderLabel(path: string, maxChars = 36): string {
+  if (path.length <= maxChars) return path
+  const parts = path.split("/").filter(Boolean)
+  const tail = parts.slice(-2).join("/")
+  return `…/${tail.length > maxChars ? tail.slice(-maxChars) : tail}`
 }
