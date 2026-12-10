@@ -11,7 +11,13 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Loader2, Pencil } from "lucide-react"
+import { AlertTriangle, Loader2, Pencil } from "lucide-react"
+import {
+  buildCombinedReleasePdf,
+  releaseVoucherTotals,
+  ReleaseVouchersEditor,
+  type ReleaseVoucherSelection,
+} from "@/components/release-vouchers-editor"
 import { toast } from "sonner"
 
 interface LrTeamLeader {
@@ -30,6 +36,8 @@ interface LrTeam {
 interface EditCommissionReleaseModalProps {
   release: CommissionReleaseRecord | null
   areaOptions: string[]
+  /** Voucher id → releases it is in, to flag vouchers that are already in another release. */
+  otherReleasesByVoucher: Record<string, { id: string; title: string }[]>
   onClose: () => void
   onSaved: (updated: CommissionReleaseRecord) => void
 }
@@ -55,7 +63,13 @@ function splitEmails(value: string): string[] {
     .filter(Boolean)
 }
 
-export function EditCommissionReleaseModal({ release, areaOptions, onClose, onSaved }: EditCommissionReleaseModalProps) {
+export function EditCommissionReleaseModal({
+  release,
+  areaOptions,
+  otherReleasesByVoucher,
+  onClose,
+  onSaved,
+}: EditCommissionReleaseModalProps) {
   const { profile } = useAuth()
   const [title, setTitle] = useState("")
   const [teamName, setTeamName] = useState("")
@@ -64,6 +78,8 @@ export function EditCommissionReleaseModal({ release, areaOptions, onClose, onSa
   const [area, setArea] = useState("")
   const [remarks, setRemarks] = useState("")
   const [saving, setSaving] = useState(false)
+  const [saveStep, setSaveStep] = useState<string | null>(null)
+  const [voucherSel, setVoucherSel] = useState<ReleaseVoucherSelection | null>(null)
 
   const [lrTeams, setLrTeams] = useState<LrTeam[]>([])
   const [loadingTeams, setLoadingTeams] = useState(false)
@@ -82,6 +98,7 @@ export function EditCommissionReleaseModal({ release, areaOptions, onClose, onSa
     setArea(release.assigned_area || "")
     setRemarks(release.remarks || "")
     setTeamSearch("")
+    setVoucherSel(null)
   }, [release])
 
   // Load LR App teams once (same source as "Merge into Release")
@@ -166,7 +183,18 @@ export function EditCommissionReleaseModal({ release, areaOptions, onClose, onSa
     const changed = (Object.keys(next) as EditableField[]).filter(
       (k) => (next[k] || "") !== ((release as any)[k] || "")
     )
-    if (changed.length === 0) {
+    const vouchersChanged = Boolean(voucherSel?.changed)
+    if (vouchersChanged && voucherSel) {
+      if (voucherSel.loading) {
+        toast.error("The vouchers are still loading. Try again in a moment.")
+        return
+      }
+      if (voucherSel.vouchers.length === 0) {
+        toast.error("A release needs at least one voucher. To remove every voucher, delete the release instead.")
+        return
+      }
+    }
+    if (changed.length === 0 && !vouchersChanged) {
       toast.info("No changes to save")
       onClose()
       return
@@ -174,8 +202,40 @@ export function EditCommissionReleaseModal({ release, areaOptions, onClose, onSa
 
     setSaving(true)
     try {
-      const patch: Record<string, string | null> = {}
+      const patch: Record<string, unknown> = {}
       changed.forEach((k) => (patch[k] = next[k]))
+
+      // Added / removed vouchers: new totals and a rebuilt combined PDF, as "Merge into Release" does
+      let voucherChange: {
+        added: string[]
+        removed: string[]
+        before: { gross: number; net: number }
+        after: { gross: number; net: number; tax: number }
+      } | null = null
+      if (vouchersChanged && voucherSel) {
+        const vouchers = voucherSel.vouchers
+        const totals = releaseVoucherTotals(vouchers)
+        const userName = profile?.full_name || "Accounting"
+        setSaveStep("Rebuilding the combined PDF…")
+        const combinedPdfUrl = await buildCombinedReleasePdf(vouchers, {
+          title: nextTitle,
+          area: next.assigned_area || profile?.assigned_area || "Cebu",
+          userName,
+        })
+        patch.voucher_ids = vouchers.map((v) => v.id)
+        patch.voucher_numbers = vouchers.map((v) => v.voucher_number).filter(Boolean)
+        patch.total_gross_comm = totals.gross
+        patch.total_net_comm = totals.net
+        patch.combined_pdf_url = combinedPdfUrl
+        voucherChange = {
+          added: voucherSel.added.map((v) => v.voucher_number || v.id),
+          removed: voucherSel.removed.map((v) => v.voucher_number || v.id),
+          before: { gross: Number(release.total_gross_comm) || 0, net: Number(release.total_net_comm) || 0 },
+          after: totals,
+        }
+      }
+
+      setSaveStep("Saving…")
       const { error } = await supabase
         .from("commission_releases")
         .update({ ...patch, updated_at: new Date().toISOString() })
@@ -189,24 +249,41 @@ export function EditCommissionReleaseModal({ release, areaOptions, onClose, onSa
       }
 
       if (profile?.id) {
-        const summary = changed
-          .map((k) => `${FIELD_LABELS[k]}: "${(release as any)[k] || "—"}" → "${next[k] || "—"}"`)
-          .join("; ")
-        logNotification(supabase, {
-          action: "commission_release_updated",
-          description: `Edited Commission Release "${release.title}": ${summary}`,
-          meta: JSON.stringify({
-            release_id: release.id,
-            changes: Object.fromEntries(changed.map((k) => [k, { from: (release as any)[k] ?? null, to: next[k] }])),
-          }),
+        const actor = {
           user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
           user_email: profile.email || "",
           user_name: profile.full_name || profile.email || profile.id,
           user_uuid: profile.id,
-        })
+        }
+        if (changed.length > 0) {
+          const summary = changed
+            .map((k) => `${FIELD_LABELS[k]}: "${(release as any)[k] || "—"}" → "${next[k] || "—"}"`)
+            .join("; ")
+          logNotification(supabase, {
+            action: "commission_release_updated",
+            description: `Edited Commission Release "${release.title}": ${summary}`,
+            meta: JSON.stringify({
+              release_id: release.id,
+              changes: Object.fromEntries(changed.map((k) => [k, { from: (release as any)[k] ?? null, to: next[k] }])),
+            }),
+            ...actor,
+          })
+        }
+        if (voucherChange) {
+          const parts = [
+            voucherChange.added.length ? `added ${voucherChange.added.map((n) => `#${n}`).join(", ")}` : "",
+            voucherChange.removed.length ? `removed ${voucherChange.removed.map((n) => `#${n}`).join(", ")}` : "",
+          ].filter(Boolean)
+          logNotification(supabase, {
+            action: "commission_release_vouchers_updated",
+            description: `Commission Release "${nextTitle}": ${parts.join("; ")}. Gross ₱${voucherChange.before.gross.toFixed(2)} → ₱${voucherChange.after.gross.toFixed(2)}, net ₱${voucherChange.before.net.toFixed(2)} → ₱${voucherChange.after.net.toFixed(2)}.`,
+            meta: JSON.stringify({ release_id: release.id, ...voucherChange }),
+            ...actor,
+          })
+        }
       }
 
-      toast.success("Release updated")
+      toast.success(voucherChange ? "Release updated and its combined PDF rebuilt" : "Release updated")
       onSaved({ ...release, ...patch } as CommissionReleaseRecord)
       onClose()
     } catch (err: any) {
@@ -214,20 +291,21 @@ export function EditCommissionReleaseModal({ release, areaOptions, onClose, onSa
       toast.error(err?.message || "Failed to update release")
     } finally {
       setSaving(false)
+      setSaveStep(null)
     }
   }
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && !saving && onClose()}>
-      <DialogContent className="max-w-xl bg-white text-[#0f172a] max-h-[92vh] overflow-y-auto">
+      <DialogContent className="max-w-3xl bg-white text-[#0f172a] max-h-[92vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="text-[#001f3f] flex items-center gap-2">
             <Pencil className="h-5 w-5" />
             Edit Release
           </DialogTitle>
           <DialogDescription>
-            Update the release name, the team leader it is sent to, area and remarks. Vouchers, totals and the
-            combined PDF stay the same.
+            Update the release name, the team leader it is sent to, area, remarks and its vouchers. Adding or
+            removing vouchers recalculates the totals and rebuilds the combined PDF.
           </DialogDescription>
         </DialogHeader>
 
@@ -357,6 +435,27 @@ export function EditCommissionReleaseModal({ release, areaOptions, onClose, onSa
             </datalist>
           </div>
 
+          {release && (
+            <div className="space-y-2">
+              {voucherSel?.changed &&
+                ((release.status || "") === "approved" || (release.email_history?.length || 0) > 0) && (
+                  <p className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-800">
+                    <AlertTriangle className="h-3.5 w-3.5 mt-px shrink-0" />
+                    This release was already {(release.status || "") === "approved" ? "approved" : "emailed to the team"}.
+                    After changing its vouchers, send the updated PDF again so everyone has the same totals.
+                  </p>
+                )}
+              <ReleaseVouchersEditor
+                releaseId={release.id}
+                voucherIds={release.voucher_ids}
+                voucherNumbers={release.voucher_numbers}
+                otherReleasesByVoucher={otherReleasesByVoucher}
+                disabled={saving}
+                onChange={setVoucherSel}
+              />
+            </div>
+          )}
+
           <div className="space-y-1.5">
             <Label className="text-xs font-semibold text-[#001f3f]">Remarks</Label>
             <Textarea
@@ -379,7 +478,7 @@ export function EditCommissionReleaseModal({ release, areaOptions, onClose, onSa
               className="bg-[#001f3f] hover:bg-[#003366] text-white"
             >
               {saving && <Loader2 className="h-4 w-4 mr-1.5 animate-spin" />}
-              Save Changes
+              {saving && saveStep ? saveStep : voucherSel?.changed ? "Save & Rebuild PDF" : "Save Changes"}
             </Button>
           </div>
         </div>

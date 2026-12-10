@@ -150,8 +150,12 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
   const [voucherListFilter, setVoucherListFilter] = useState("")
 
   const handleReleaseEdited = (updated: CommissionReleaseRecord) => {
-    setReleases((prev) => prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)))
+    const before = releases.find((r) => r.id === updated.id)
+    const next = releases.map((r) => (r.id === updated.id ? { ...r, ...updated } : r))
+    setReleases(next)
     setSelectedRelease((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev))
+    // Vouchers added or removed: reload the withholding tax of the vouchers now in the releases
+    if (before && before.voucher_ids.join("|") !== updated.voucher_ids.join("|")) loadVoucherTaxes(next)
   }
   const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null)
   const [uploadingPot, setUploadingPot] = useState(false)
@@ -438,6 +442,19 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
     const start = (safePage - 1) * pageSize
     return filteredReleases.slice(start, start + pageSize)
   }, [filteredReleases, currentPage, pageSize])
+
+  /** Voucher id → the releases it is in (used to flag vouchers already in a release when adding). */
+  const releasesByVoucher = useMemo(() => {
+    const map: Record<string, { id: string; title: string }[]> = {}
+    for (const r of releases) {
+      for (const id of r.voucher_ids) {
+        if (!id) continue
+        if (!map[id]) map[id] = []
+        map[id].push({ id: r.id, title: r.title || "Untitled release" })
+      }
+    }
+    return map
+  }, [releases])
 
   /** Total withholding tax of a release's vouchers; null while the vouchers are loading. */
   const releaseTax = (r: CommissionReleaseRecord): number | null =>
@@ -1169,21 +1186,41 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                         ? " · highlighted = matches your search"
                         : ""}
                     </p>
-                    <Button
-                      type="button"
-                      size="sm"
-                      className="bg-[#001f3f] text-white hover:bg-[#00326a]"
-                      onClick={() => {
-                        const rel = voucherListRelease
-                        setVoucherListRelease(null)
-                        setVoucherListFilter("")
-                        // let this dialog close before the details dialog opens
-                        window.setTimeout(() => setSelectedRelease(rel), 60)
-                      }}
-                    >
-                      <Eye className="w-4 h-4 mr-1.5" />
-                      Open release
-                    </Button>
+                    <div className="flex flex-wrap gap-2">
+                      {!isReadOnly && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="border-slate-300 bg-white text-[#001f3f]"
+                          onClick={() => {
+                            const rel = voucherListRelease
+                            setVoucherListRelease(null)
+                            setVoucherListFilter("")
+                            // let this dialog close before the edit dialog opens
+                            window.setTimeout(() => setEditRelease(rel), 60)
+                          }}
+                        >
+                          <Pencil className="w-4 h-4 mr-1.5" />
+                          Add / remove vouchers
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="bg-[#001f3f] text-white hover:bg-[#00326a]"
+                        onClick={() => {
+                          const rel = voucherListRelease
+                          setVoucherListRelease(null)
+                          setVoucherListFilter("")
+                          // let this dialog close before the details dialog opens
+                          window.setTimeout(() => setSelectedRelease(rel), 60)
+                        }}
+                      >
+                        <Eye className="w-4 h-4 mr-1.5" />
+                        Open release
+                      </Button>
+                    </div>
                   </div>
                 </>
               )
@@ -1584,6 +1621,7 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
         <EditCommissionReleaseModal
           release={editRelease}
           areaOptions={availableAreas}
+          otherReleasesByVoucher={releasesByVoucher}
           onClose={() => setEditRelease(null)}
           onSaved={handleReleaseEdited}
         />
