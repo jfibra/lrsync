@@ -129,6 +129,10 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
   const [selectedRelease, setSelectedRelease] = useState<CommissionReleaseRecord | null>(null)
   const [emailModalRelease, setEmailModalRelease] = useState<CommissionReleaseRecord | null>(null)
   const [editRelease, setEditRelease] = useState<CommissionReleaseRecord | null>(null)
+  // Release opened from a voucher's "tagged for release" link (?release=<id>). While the
+  // search box still holds its title, the search matches that exact release only.
+  const [focusRelease, setFocusRelease] = useState<{ id: string; title: string } | null>(null)
+  const pendingFocusIdRef = useRef<string | null | undefined>(undefined)
 
   const handleReleaseEdited = (updated: CommissionReleaseRecord) => {
     setReleases((prev) => prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)))
@@ -305,6 +309,8 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
     }
   }
 
+  const focusActive = Boolean(focusRelease && searchTerm === focusRelease.title)
+
   const filteredReleases = useMemo(() => {
     const q = searchTerm.trim().toLowerCase()
     return releases.filter((r) => {
@@ -325,7 +331,9 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
         if (filterMonths.length > 0 && filterMonths.length < 12 && !filterMonths.includes(mo)) return false
       }
 
-      if (q) {
+      if (focusActive && focusRelease) {
+        if (r.id !== focusRelease.id) return false
+      } else if (q) {
         const m1 = (r.title || "").toLowerCase().includes(q)
         const m2 = (r.remarks || "").toLowerCase().includes(q)
         const m3 = (r.voucher_numbers || []).some((vn) => vn.toLowerCase().includes(q))
@@ -337,7 +345,49 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
       }
       return true
     })
-  }, [releases, searchTerm, filterStatus, filterPotStatus, filterTeam, filterArea, filterYear, filterMonths])
+  }, [
+    releases,
+    searchTerm,
+    focusActive,
+    focusRelease,
+    filterStatus,
+    filterPotStatus,
+    filterTeam,
+    filterArea,
+    filterYear,
+    filterMonths,
+  ])
+
+  // Once releases have loaded, apply ?release=<id> from the URL a single time.
+  useEffect(() => {
+    if (loading) return
+    if (pendingFocusIdRef.current === undefined) {
+      const raw = new URLSearchParams(window.location.search).get("release")
+      pendingFocusIdRef.current = raw ? raw.trim() : null
+    }
+    const id = pendingFocusIdRef.current
+    if (!id) return
+    pendingFocusIdRef.current = null
+
+    const found = releases.find((r) => r.id === id)
+    if (!found) {
+      toast.error("That release was not found. It may have been deleted or is outside your area.")
+      return
+    }
+    setFilterStatus("all")
+    setFilterPotStatus("all")
+    setFilterTeam("all")
+    setFilterArea("all")
+    setFilterYear("all")
+    setFilterMonths([])
+    setSearchTerm(found.title)
+    setFocusRelease({ id: found.id, title: found.title })
+    window.setTimeout(() => {
+      document
+        .getElementById(`release-row-${found.id}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" })
+    }, 150)
+  }, [loading, releases])
 
   useEffect(() => {
     setCurrentPage(1)
@@ -719,8 +769,13 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                   paginatedReleases.map((r) => (
                     <TableRow
                       key={r.id}
+                      id={`release-row-${r.id}`}
                       onClick={() => setSelectedRelease(r)}
-                      className="hover:bg-slate-50 cursor-pointer"
+                      className={
+                        focusActive && focusRelease?.id === r.id
+                          ? "cursor-pointer bg-emerald-50 hover:bg-emerald-100/70 [&>td:first-child]:shadow-[inset_4px_0_0_0_#10b981]"
+                          : "hover:bg-slate-50 cursor-pointer"
+                      }
                     >
                       <TableCell className="font-bold text-[#001f3f]">
                         <div>{r.title}</div>

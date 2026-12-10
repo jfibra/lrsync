@@ -72,6 +72,19 @@ interface CommissionVouchersManagerProps {
   role: "super_admin" | "secretary"
 }
 
+/** A Commission Release a voucher has been merged into. */
+interface VoucherReleaseTag {
+  id: string
+  title: string
+  status: string | null
+}
+
+const RELEASE_TAG_STATUS_LABEL: Record<string, string> = {
+  for_invoice_issuance: "For Invoice Issuance",
+  for_approval: "For Approval",
+  approved: "Approved",
+}
+
 export function CommissionVouchersManager({ role }: CommissionVouchersManagerProps) {
   const { profile } = useAuth()
   const [vouchers, setVouchers] = useState<CommissionVoucherData[]>([])
@@ -109,6 +122,9 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
   const [attachVoucher, setAttachVoucher] = useState<CommissionVoucherData | null>(null)
   const [uploadingAttachments, setUploadingAttachments] = useState(false)
   const extraFilesInputRef = useRef<HTMLInputElement | null>(null)
+
+  // Releases each voucher has been merged into, keyed by voucher id
+  const [releaseTagsByVoucher, setReleaseTagsByVoucher] = useState<Record<string, VoucherReleaseTag[]>>({})
 
   // Multi-select & Merge into Releases state
   const [selectedIds, setSelectedIds] = useState<string[]>([])
@@ -198,8 +214,48 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
     }
   }
 
+  // Vouchers don't store their release, so build the voucher -> release map from
+  // commission_releases.voucher_ids. Failures leave the tags empty (no colouring).
+  const fetchReleaseTags = async () => {
+    try {
+      let { data, error } = await supabase
+        .from("commission_releases")
+        .select("id, title, voucher_ids, status")
+        .order("created_at", { ascending: false })
+      if (error && /status/i.test(error.message || "")) {
+        const retry = await supabase
+          .from("commission_releases")
+          .select("id, title, voucher_ids")
+          .order("created_at", { ascending: false })
+        data = retry.data as typeof data
+        error = retry.error
+      }
+      if (error || !data) return
+
+      const map: Record<string, VoucherReleaseTag[]> = {}
+      for (const r of data as any[]) {
+        const tag: VoucherReleaseTag = {
+          id: String(r.id),
+          title: String(r.title || "Untitled release"),
+          status: r.status ? String(r.status) : null,
+        }
+        const ids: unknown[] = Array.isArray(r.voucher_ids) ? r.voucher_ids : []
+        for (const vid of ids) {
+          if (!vid) continue
+          const key = String(vid)
+          if (!map[key]) map[key] = []
+          if (!map[key].some((t) => t.id === tag.id)) map[key].push(tag)
+        }
+      }
+      setReleaseTagsByVoucher(map)
+    } catch (err) {
+      console.error("Error fetching commission release tags:", err)
+    }
+  }
+
   useEffect(() => {
     fetchVouchers()
+    fetchReleaseTags()
   }, [profile?.id])
 
   // Load LR App teams when Merge into Release modal opens
@@ -348,6 +404,8 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
       if (filterOrigin === "direct_only" && v.is_converted_from_report) return false
       if (filterOrigin === "from_reports" && !v.is_converted_from_report) return false
       if (filterOrigin === "unencoded_only" && !v.is_unencoded_sale) return false
+      if (filterOrigin === "in_release" && !(v.id && releaseTagsByVoucher[v.id]?.length)) return false
+      if (filterOrigin === "not_in_release" && v.id && releaseTagsByVoucher[v.id]?.length) return false
       if (
         filterOrigin === "tl_um_shares" &&
         v.recipient_role !== "team_leader" &&
@@ -388,6 +446,7 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
           v.team_name,
           v.assigned_area,
           String(v.source_commission_report_number || ""),
+          ...(v.id ? (releaseTagsByVoucher[v.id] || []).map((t) => t.title) : []),
         ]
           .filter(Boolean)
           .join(" ")
@@ -429,6 +488,7 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
     return sorted
   }, [
     vouchers,
+    releaseTagsByVoucher,
     filterSlipType,
     filterOrigin,
     filterDeveloper,
@@ -957,6 +1017,7 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
         })
       }
 
+      fetchReleaseTags()
       setSelectedIds([])
       setReleaseTeamName("")
       setReleaseTeamLeaderName("")
@@ -1469,6 +1530,8 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
                 <SelectItem value="from_reports">Converted from Commission Reports</SelectItem>
                 <SelectItem value="unencoded_only">Unencoded Sales Only</SelectItem>
                 <SelectItem value="tl_um_shares">Team Leader / Unit Manager Shares</SelectItem>
+                <SelectItem value="in_release">Tagged for Release</SelectItem>
+                <SelectItem value="not_in_release">Not Yet in a Release</SelectItem>
               </SelectContent>
             </Select>
             {activeFilterCount > 0 && (
@@ -1640,6 +1703,12 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
               {isReadOnly
                 ? "View and download saved Commission Vouchers."
                 : "Check vouchers to merge them (along with extra attachments) into a Release, or manage individual vouchers."}
+              {Object.keys(releaseTagsByVoucher).length > 0 && (
+                <span className="ml-1 inline-flex items-center gap-1 align-middle text-xs text-emerald-800">
+                  <span className="inline-block h-3 w-3 rounded-sm border border-emerald-300 bg-emerald-100" />
+                  Green rows are already tagged for a release.
+                </span>
+              )}
             </CardDescription>
           </div>
           <div className="flex items-center gap-2">
@@ -1736,10 +1805,18 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
                   paginatedVouchers.map((v) => {
                     const isSelected = Boolean(v.id && selectedIds.includes(v.id))
                     const extraCount = v.attachments?.length || 0
+                    const releaseTags = (v.id && releaseTagsByVoucher[v.id]) || []
+                    const inRelease = releaseTags.length > 0
                     return (
                       <TableRow
                         key={v.id}
-                        className={isSelected ? "bg-sky-50/90 hover:bg-sky-100/70" : "hover:bg-slate-50"}
+                        className={
+                          isSelected
+                            ? "bg-sky-50/90 hover:bg-sky-100/70"
+                            : inRelease
+                              ? "bg-emerald-50/80 hover:bg-emerald-100/60 [&>td:first-child]:shadow-[inset_4px_0_0_0_#10b981]"
+                              : "hover:bg-slate-50"
+                        }
                       >
                         {!isReadOnly && (
                           <TableCell className="text-center">
@@ -1785,6 +1862,24 @@ export function CommissionVouchersManager({ role }: CommissionVouchersManagerPro
                                 Unencoded Sale
                               </Badge>
                             )}
+                            {releaseTags.map((rt) => (
+                              <a
+                                key={rt.id}
+                                href={`/dashboard/${roleSlug}/releases?release=${encodeURIComponent(rt.id)}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={`Tagged for release "${rt.title}"${
+                                  rt.status && RELEASE_TAG_STATUS_LABEL[rt.status]
+                                    ? ` (${RELEASE_TAG_STATUS_LABEL[rt.status]})`
+                                    : ""
+                                }. Click to open it in Commission Releases in a new tab.`}
+                                className="inline-flex max-w-[190px] items-center gap-1 rounded border border-emerald-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 hover:underline"
+                              >
+                                <Layers className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{rt.title}</span>
+                                <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                              </a>
+                            ))}
                           </div>
                         </TableCell>
                         <TableCell className="text-xs font-medium text-slate-900 max-w-[180px] truncate">
