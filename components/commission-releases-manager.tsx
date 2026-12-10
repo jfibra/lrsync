@@ -144,6 +144,9 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
   const pendingFocusIdRef = useRef<string | null | undefined>(undefined)
   // "All voucher #'s" modal for one release
   const [voucherListRelease, setVoucherListRelease] = useState<CommissionReleaseRecord | null>(null)
+  // Withholding tax of each voucher in the releases (voucher id → amount). Releases do not store
+  // it, so it is summed from their vouchers; null until loaded.
+  const [voucherTax, setVoucherTax] = useState<Record<string, number> | null>(null)
   const [voucherListFilter, setVoucherListFilter] = useState("")
 
   const handleReleaseEdited = (updated: CommissionReleaseRecord) => {
@@ -156,6 +159,28 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
 
   const roleSlug = role === "super_admin" ? "super-admin" : "secretary"
   const isReadOnly = role === "secretary"
+
+  /** Loads the withholding tax of every voucher in these releases. */
+  const loadVoucherTaxes = async (rows: CommissionReleaseRecord[]) => {
+    const ids = Array.from(new Set(rows.flatMap((r) => r.voucher_ids).filter(Boolean)))
+    const taxes: Record<string, number> = {}
+    try {
+      for (let i = 0; i < ids.length; i += 150) {
+        const { data, error } = await supabase
+          .from("commission_vouchers")
+          .select("id, withholding_tax")
+          .in("id", ids.slice(i, i + 150))
+        if (error) throw error
+        for (const v of (data || []) as { id: string; withholding_tax: number | string | null }[]) {
+          taxes[v.id] = Number(v.withholding_tax) || 0
+        }
+      }
+      setVoucherTax(taxes)
+    } catch (err) {
+      console.error("Error loading voucher withholding tax:", err)
+      setVoucherTax(null)
+    }
+  }
 
   const fetchReleases = async () => {
     setLoading(true)
@@ -186,6 +211,7 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
           )
         }
         setReleases(rows)
+        loadVoucherTaxes(rows)
 
         if (selectedRelease) {
           const updated = rows.find((r) => r.id === selectedRelease.id)
@@ -413,17 +439,25 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
     return filteredReleases.slice(start, start + pageSize)
   }, [filteredReleases, currentPage, pageSize])
 
+  /** Total withholding tax of a release's vouchers; null while the vouchers are loading. */
+  const releaseTax = (r: CommissionReleaseRecord): number | null =>
+    voucherTax ? r.voucher_ids.reduce((s, id) => s + (voucherTax[id] || 0), 0) : null
+
   const stats = useMemo(() => {
     const totalGross = releases.reduce((s, r) => s + (Number(r.total_gross_comm) || 0), 0)
     const totalNet = releases.reduce((s, r) => s + (Number(r.total_net_comm) || 0), 0)
     const totalPots = releases.reduce((s, r) => s + (r.pot_files?.length || 0), 0)
+    const totalTax = voucherTax
+      ? releases.reduce((s, r) => s + r.voucher_ids.reduce((t, id) => t + (voucherTax[id] || 0), 0), 0)
+      : null
     return {
       count: releases.length,
       totalGross,
+      totalTax,
       totalNet,
       totalPots,
     }
-  }, [releases])
+  }, [releases, voucherTax])
 
   const formatCurrency = (val: number) =>
     new Intl.NumberFormat("en-PH", {
@@ -619,7 +653,7 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
       </div>
 
       {/* Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
         <Card className="bg-white border-slate-200 shadow-sm">
           <CardContent className="p-5">
             <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Total Releases</p>
@@ -631,6 +665,14 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
             <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Total Gross Comm.</p>
             <p className="text-2xl font-extrabold text-sky-700 mt-1">
               {formatCurrency(stats.totalGross)}
+            </p>
+          </CardContent>
+        </Card>
+        <Card className="bg-white border-slate-200 shadow-sm">
+          <CardContent className="p-5">
+            <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Total Withholding Tax</p>
+            <p className="text-2xl font-extrabold text-rose-700 mt-1">
+              {stats.totalTax === null ? "—" : formatCurrency(stats.totalTax)}
             </p>
           </CardContent>
         </Card>
@@ -758,6 +800,7 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                   <TableHead className="text-white font-semibold">Status</TableHead>
                   <TableHead className="text-white font-semibold">Vouchers Included</TableHead>
                   <TableHead className="text-white font-semibold text-right">Total Gross Comm.</TableHead>
+                  <TableHead className="text-white font-semibold text-right">Withholding Tax</TableHead>
                   <TableHead className="text-white font-semibold text-right">Total Net Comm.</TableHead>
                   <TableHead className="text-white font-semibold text-center">POT Files</TableHead>
                   <TableHead className="text-white font-semibold">Combined PDF</TableHead>
@@ -768,13 +811,13 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
               <TableBody>
                 {loading ? (
                   <TableRow>
-                    <TableCell colSpan={10} className="text-center py-12 text-slate-500">
+                    <TableCell colSpan={11} className="text-center py-12 text-slate-500">
                       Loading commission releases...
                     </TableCell>
                   </TableRow>
                 ) : paginatedReleases.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={10} className="text-center py-12 text-slate-500">
+                    <TableCell colSpan={11} className="text-center py-12 text-slate-500">
                       No commission releases found. Highlight vouchers on the Vouchers page and click &ldquo;Merge into Release&rdquo;.
                     </TableCell>
                   </TableRow>
@@ -906,6 +949,12 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                       </TableCell>
                       <TableCell className="text-right font-bold text-[#001f3f]">
                         {formatCurrency(r.total_gross_comm)}
+                      </TableCell>
+                      <TableCell className="text-right font-semibold text-rose-700">
+                        {(() => {
+                          const tax = releaseTax(r)
+                          return tax === null ? "—" : formatCurrency(tax)
+                        })()}
                       </TableCell>
                       <TableCell className="text-right font-extrabold text-emerald-700">
                         {formatCurrency(r.total_net_comm)}
@@ -1047,7 +1096,10 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                     </DialogTitle>
                     <DialogDescription>
                       {all.length} voucher{all.length === 1 ? "" : "s"} · Gross{" "}
-                      {formatCurrency(voucherListRelease.total_gross_comm)} · Net{" "}
+                      {formatCurrency(voucherListRelease.total_gross_comm)}
+                      {releaseTax(voucherListRelease) !== null &&
+                        ` · Withholding tax ${formatCurrency(releaseTax(voucherListRelease) || 0)}`}{" "}
+                      · Net{" "}
                       {formatCurrency(voucherListRelease.total_net_comm)}
                     </DialogDescription>
                   </DialogHeader>
@@ -1303,12 +1355,21 @@ export function CommissionReleasesManager({ role }: CommissionReleasesManagerPro
                 </div>
               )}
 
-              {/* Total Gross Comm. & Total Net Comm. */}
+              {/* Total Gross Comm., Withholding Tax & Total Net Comm. */}
               <div className="flex flex-wrap items-start gap-10 pt-1">
                 <div>
                   <div className="text-sm text-slate-600">Total Gross Comm.</div>
                   <div className="text-2xl font-normal text-slate-900 mt-0.5">
                     {formatCurrency(selectedRelease.total_gross_comm)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-sm text-slate-600">Withholding Tax</div>
+                  <div className="text-2xl font-normal text-slate-900 mt-0.5">
+                    {(() => {
+                      const tax = releaseTax(selectedRelease)
+                      return tax === null ? "—" : formatCurrency(tax)
+                    })()}
                   </div>
                 </div>
                 <div>
