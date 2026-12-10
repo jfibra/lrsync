@@ -4,12 +4,18 @@ import { z } from "zod"
 import { getUserClientFromRequest } from "@/lib/supabase/user-client-from-request"
 import {
   ATTACHMENT_READINGS_TABLE,
-  failedReadingColumns,
   readingToColumns,
   type AnalyzeAttachmentResponse,
   type AttachmentKeyField,
   type AttachmentReading,
 } from "@/lib/attachment-reading"
+import {
+  countAiAttempt,
+  failedTryUpdate,
+  readingSaveStatuses,
+  UNREADABLE_PROMPT_RULE,
+  writeReaderColumns,
+} from "@/lib/reader-review"
 
 // Attachments Reader: reads ONE uploaded attachment (image, or up to the first few
 // pages of a PDF rendered as JPEG + its text layer) with Perplexity Vision and
@@ -19,11 +25,15 @@ import {
 // (as the signed-in user, so RLS still applies). `after()` keeps the function alive
 // until that save is done, so a reading is stored exactly once even if the browser
 // tab is closed or refreshed while the AI is still working.
+//
+// Each try is counted on the record (ai_attempts) before the AI is called. A file the AI says it
+// cannot read, or that times out / gets no usable answer on repeated tries, is tagged "unreadable"
+// so it is not read again automatically.
 
 export const maxDuration = 60
 
 // Bump when the extraction rules change, so older readings can be identified.
-const READER_VERSION = 2
+const READER_VERSION = 3
 
 // Leuterio Realty & Brokerage's own TIN (printed as the PAYEE TIN on developer vouchers).
 // It is never the developer / payor TIN we want to record.
@@ -105,6 +115,8 @@ File: "${fileName}" (${fileKind === "pdf" ? `PDF, ${pageCount} page${pageCount =
 
 Return ONLY valid JSON (no markdown fences, no commentary) with exactly this shape:
 {
+  "readable": true,
+  "unreadable_reason": "string | null",
   "document_type": "Reservation Agreement | Contract to Sell | Deed of Sale | Buyer Information Sheet | Official Receipt | Acknowledgement Receipt | Sales Invoice | Commission Billing / Statement | Commission Computation | Statement of Account | Cheque | Deposit Slip | Check Voucher | BIR 2307 | Valid ID | Other",
   "buyer_name": "string | null",
   "developer_name": "string | null",
@@ -140,7 +152,8 @@ Field rules:
 - bank_name: the bank on a cheque / deposit slip / "Cash in Bank - <bank>" line, if any.
 - key_fields: up to 15 OTHER important facts not covered above, using the document's own labels, e.g. Release (1st partial release 25%), Brokers Commission (debit), Withholding Tax, Input Tax / VAT, Sales Voucher Cert No., Reservation Fee, Downpayment, Monthly Amortization, Payment Terms, Discount, Net Selling Price, Cheque No., Account No., Mode of Payment, Due Date.
 - All money as plain numbers (no commas, no currency symbols). All dates as YYYY-MM-DD.
-- Read only what is visible. Use null for anything not on the document. Do not guess or invent values.`
+- Read only what is visible. Use null for anything not on the document. Do not guess or invent values.
+${UNREADABLE_PROMPT_RULE}`
 }
 
 async function readWithAi(input: ReadRequest): Promise<AnalyzeAttachmentResponse> {
@@ -188,14 +201,14 @@ async function readWithAi(input: ReadRequest): Promise<AnalyzeAttachmentResponse
     const firstBrace = stripped.indexOf("{")
     const lastBrace = stripped.lastIndexOf("}")
     if (firstBrace === -1 || lastBrace <= firstBrace) {
-      return { ok: false, error: "AI did not return a readable result." }
+      return { ok: false, error: "AI did not return a readable result.", fileProblem: true }
     }
 
     let extracted: Record<string, unknown>
     try {
       extracted = JSON.parse(stripped.slice(firstBrace, lastBrace + 1))
     } catch {
-      return { ok: false, error: "AI returned invalid JSON." }
+      return { ok: false, error: "AI returned invalid JSON.", fileProblem: true }
     }
 
     const buyerName = toStringOrNull(extracted.buyer_name, 200)
@@ -220,6 +233,7 @@ async function readWithAi(input: ReadRequest): Promise<AnalyzeAttachmentResponse
     if (brokerShare === null) brokerShareLabel = null
 
     const reading: AttachmentReading = {
+      unreadable_reason: null,
       document_type: toStringOrNull(extracted.document_type, 80),
       buyer_name: buyerName,
       developer_name: toStringOrNull(extracted.developer_name, 200),
@@ -240,6 +254,30 @@ async function readWithAi(input: ReadRequest): Promise<AnalyzeAttachmentResponse
       reader_version: READER_VERSION,
     }
 
+    // Unreadable: the AI says so, or nothing usable came back
+    const hasDetails =
+      [
+        reading.buyer_name,
+        reading.developer_name,
+        reading.project_name,
+        reading.property_details,
+        reading.agent_name,
+        reading.tcp,
+        reading.amount,
+        reading.broker_share,
+        reading.commission_rate,
+        reading.reference_number,
+        reading.document_date,
+        reading.tin,
+        reading.bank_name,
+      ].some((v) => v !== null) || reading.key_fields.length > 0
+    const saysUnreadable = extracted.readable === false || String(extracted.readable).toLowerCase() === "false"
+    reading.unreadable_reason = saysUnreadable
+      ? toStringOrNull(extracted.unreadable_reason, 300) || "The AI could not read this file clearly."
+      : !hasDetails
+        ? "The AI could not read any details from this file."
+        : null
+
     return { ok: true, reading, model }
   } catch (error: any) {
     const timedOut = error?.name === "AbortError"
@@ -247,28 +285,37 @@ async function readWithAi(input: ReadRequest): Promise<AnalyzeAttachmentResponse
     return {
       ok: false,
       error: timedOut ? "AI reading timed out. Try Re-read." : "Unexpected error while reading the attachment.",
+      fileProblem: timedOut,
     }
   }
 }
 
-/** Saves the result on the record. A failure never overwrites an already-completed reading. */
-async function saveResult(db: SupabaseClient, recordId: string, result: AnalyzeAttachmentResponse): Promise<boolean> {
+/**
+ * Saves the result on the record. A failure never overwrites a completed reading, and a new
+ * "unreadable" answer never replaces one either.
+ */
+async function saveResult(
+  db: SupabaseClient,
+  recordId: string,
+  result: AnalyzeAttachmentResponse,
+  attempts: number | null
+): Promise<boolean> {
   try {
     if (result.ok && result.reading) {
-      const { data, error } = await db
-        .from(ATTACHMENT_READINGS_TABLE)
-        .update(readingToColumns(result.reading, result.model ?? null))
-        .eq("id", recordId)
-        .select("id")
-      if (error) console.error("Attachment reading save failed:", error.message)
-      return !error && (data?.length ?? 0) > 0
+      const unreadable = Boolean(result.reading.unreadable_reason)
+      const saved = await writeReaderColumns(
+        db,
+        ATTACHMENT_READINGS_TABLE,
+        recordId,
+        readingToColumns(result.reading, result.model ?? null),
+        readingSaveStatuses(unreadable)
+      )
+      if (!saved.ok) console.error("Attachment reading save failed:", saved.error)
+      return saved.ok && (saved.rows > 0 || unreadable)
     }
-    const { error } = await db
-      .from(ATTACHMENT_READINGS_TABLE)
-      .update(failedReadingColumns(result.error || "AI reading failed"))
-      .eq("id", recordId)
-      .neq("status", "completed")
-    return !error
+    const failure = failedTryUpdate(result.error || "AI reading failed", attempts, Boolean(result.fileProblem))
+    const saved = await writeReaderColumns(db, ATTACHMENT_READINGS_TABLE, recordId, failure.columns, failure.onlyStatuses)
+    return saved.ok
   } catch (err) {
     console.error("Attachment reading save error:", err)
     return false
@@ -276,8 +323,9 @@ async function saveResult(db: SupabaseClient, recordId: string, result: AnalyzeA
 }
 
 async function runReading(input: ReadRequest, db: SupabaseClient): Promise<AnalyzeAttachmentResponse> {
+  const attempts = input.recordId ? await countAiAttempt(db, ATTACHMENT_READINGS_TABLE, input.recordId) : null
   const result = await readWithAi(input)
-  if (input.recordId) result.saved = await saveResult(db, input.recordId, result)
+  if (input.recordId) result.saved = await saveResult(db, input.recordId, result, attempts)
   return result
 }
 

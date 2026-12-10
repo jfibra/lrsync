@@ -8,7 +8,7 @@ import { formatS3Url } from "@/utils/s3-url"
 import type { AnalyzeAttachmentResponse, AttachmentReading } from "@/lib/attachment-reading"
 import type { SaleMatchResponse } from "@/lib/attachment-sale-match"
 
-export { readingToColumns, failedReadingColumns } from "@/lib/attachment-reading"
+export { readingToColumns } from "@/lib/attachment-reading"
 
 // ---------------------------------------------------------------------------
 // Attachments Reader client helpers

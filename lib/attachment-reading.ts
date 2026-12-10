@@ -25,6 +25,8 @@ export interface AttachmentReading {
   bank_name: string | null
   summary: string | null
   key_fields: AttachmentKeyField[]
+  /** Set when the AI could not read the file (status "unreadable"); null when it was read. */
+  unreadable_reason: string | null
   reader_version: number
 }
 
@@ -35,12 +37,15 @@ export interface AnalyzeAttachmentResponse {
   error?: string
   /** true when the server already wrote this result to sales_attachment_readings */
   saved?: boolean
+  /** true when the failure is about the file (timeout / unusable answer), not the AI service */
+  fileProblem?: boolean
 }
 
-/** Maps an AI reading onto the sales_attachment_readings columns. */
-export function readingToColumns(reading: AttachmentReading, model: string | null) {
+/** Maps an AI reading onto the sales_attachment_readings columns ("unreadable" when it could not be read). */
+export function readingToColumns(reading: AttachmentReading, model: string | null): Record<string, unknown> {
   return {
-    status: "completed" as const,
+    status: reading.unreadable_reason ? "unreadable" : "completed",
+    unreadable_reason: reading.unreadable_reason ?? null,
     document_type: reading.document_type,
     buyer_name: reading.buyer_name,
     developer_name: reading.developer_name,
@@ -63,10 +68,3 @@ export function readingToColumns(reading: AttachmentReading, model: string | nul
   }
 }
 
-/**
- * Columns for a failed reading. Apply with `.neq("status", "completed")` so a failed
- * RE-read never wipes out a reading that was already saved successfully.
- */
-export function failedReadingColumns(message: string) {
-  return { status: "failed" as const, ai_error: message.slice(0, 1000) }
-}

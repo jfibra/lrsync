@@ -4,6 +4,8 @@
 // saved as one row. The two kinds differ only in their table, document types, fields and AI rules,
 // which all live here so the reader page, the API route and the SQL (scripts/45) stay in step.
 
+import { UNREADABLE_PROMPT_RULE } from "@/lib/reader-review"
+
 export type OldRecordKind = "received" | "release"
 
 export type OldFieldType = "text" | "number" | "date" | "rate"
@@ -46,6 +48,8 @@ export interface OldRecordReading {
   key_fields: OldKeyField[]
   summary: string | null
   raw_text: string | null
+  /** Set when the AI could not read the file (status "unreadable"); null when it was read. */
+  unreadable_reason: string | null
   reader_version: number
 }
 
@@ -56,6 +60,8 @@ export interface OldRecordAnalyzeResponse {
   error?: string
   /** true when the server stored the result on the record itself */
   saved?: boolean
+  /** true when the failure is about the file (timeout / unusable answer), not the AI service */
+  fileProblem?: boolean
 }
 
 /** A line shown inside one table cell: the first non-empty value per line is shown. */
@@ -92,7 +98,7 @@ export interface OldRecordKindConfig {
   promptRules: string[]
 }
 
-export const OLD_RECORDS_READER_VERSION = 1
+export const OLD_RECORDS_READER_VERSION = 2
 
 // Leuterio Realty & Brokerage's own TIN. On BIR 2307 it is the PAYEE TIN, never the payor's.
 export const LEUTERIO_TIN_DIGITS = "180422431"
@@ -354,6 +360,8 @@ File: "${fileName}" (${fileLine}).${textBlock}
 
 Return ONLY valid JSON (no markdown fences, no comments, no commentary) with exactly this shape:
 {
+  "readable": true,
+  "unreadable_reason": "string | null",
   "document_type": "${cfg.docTypes.join(" | ")}",
   "documents_found": ["every document type visible in the file"],
   "fields": {
@@ -370,6 +378,7 @@ ${fieldMeanings}
 
 Rules:
 ${[...cfg.promptRules, ...COMMON_RULES].map((r) => `- ${r}`).join("\n")}
+${UNREADABLE_PROMPT_RULE}
 - key_fields: up to 25 OTHER facts not covered by "fields", using the document's own labels (e.g. TIN, address, signatories, check details, approval stamps, remarks, handwritten notes).`
 }
 
@@ -505,6 +514,16 @@ export function normalizeOldRecordReading(kind: OldRecordKind, extracted: Record
   const documentType = toStringOrNull(extracted.document_type, 80)
   if (documentType && !documentsFound.includes(documentType)) documentsFound.unshift(documentType)
 
+  // Unreadable: the AI says so, or nothing usable came back
+  const hasDetails =
+    Object.values(fields).some((v) => v !== null) || lineItems.length > 0 || keyFields.length > 0
+  const saysUnreadable = extracted.readable === false || String(extracted.readable).toLowerCase() === "false"
+  const unreadableReason = saysUnreadable
+    ? toStringOrNull(extracted.unreadable_reason, 300) || "The AI could not read this file clearly."
+    : !hasDetails
+      ? "The AI could not read any details from this file."
+      : null
+
   return {
     document_type: documentType,
     documents_found: documentsFound,
@@ -513,15 +532,17 @@ export function normalizeOldRecordReading(kind: OldRecordKind, extracted: Record
     key_fields: keyFields,
     summary: toStringOrNull(extracted.summary, 1500),
     raw_text: typeof extracted.raw_text === "string" ? extracted.raw_text.trim().slice(0, 12000) || null : null,
+    unreadable_reason: unreadableReason,
     reader_version: OLD_RECORDS_READER_VERSION,
   }
 }
 
-/** Column values for a completed reading. */
+/** Column values for a reading ("unreadable" when the AI could not read the file). */
 export function oldReadingToColumns(kind: OldRecordKind, reading: OldRecordReading, model: string | null) {
   const cfg = OLD_RECORD_KINDS[kind]
   const columns: Record<string, unknown> = {
-    status: "completed",
+    status: reading.unreadable_reason ? "unreadable" : "completed",
+    unreadable_reason: reading.unreadable_reason,
     document_type: reading.document_type,
     documents_found: reading.documents_found,
     line_items: reading.line_items,
@@ -538,6 +559,3 @@ export function oldReadingToColumns(kind: OldRecordKind, reading: OldRecordReadi
   return columns
 }
 
-export function oldFailedReadingColumns(message: string) {
-  return { status: "failed", ai_error: message.slice(0, 500) }
-}

@@ -6,11 +6,11 @@ import {
   buildOldRecordPrompt,
   getOldRecordConfig,
   normalizeOldRecordReading,
-  oldFailedReadingColumns,
   oldReadingToColumns,
   type OldRecordAnalyzeResponse,
   type OldRecordKind,
 } from "@/lib/old-records"
+import { countAiAttempt, failedTryUpdate, readingSaveStatuses, writeReaderColumns } from "@/lib/reader-review"
 
 // Old Received / Old Releases: reads ONE uploaded file (image, or the first pages of a PDF rendered
 // as JPEG + its text layer) with Perplexity Vision and returns the structured reading.
@@ -18,6 +18,10 @@ import {
 // When `recordId` is sent, the SERVER saves the result to the kind's table (as the signed-in user,
 // so RLS applies). `after()` keeps the function alive until that save is done, so a reading is
 // stored once even if the browser tab is closed while the AI is still working.
+//
+// Each try is counted on the record (ai_attempts) before the AI is called. A file the AI says it
+// cannot read, or that times out / gets no usable answer on repeated tries, is tagged "unreadable"
+// so it is not read again automatically.
 
 export const maxDuration = 60
 
@@ -101,7 +105,7 @@ async function readWithAi(input: ReadRequest): Promise<OldRecordAnalyzeResponse>
     const completion = await aiRes.json().catch(() => null)
     const content: string = completion?.choices?.[0]?.message?.content || ""
     const extracted = parseModelJson(content)
-    if (!extracted) return { ok: false, error: "AI did not return a readable result. Try Re-read." }
+    if (!extracted) return { ok: false, error: "AI did not return a readable result. Try Re-read.", fileProblem: true }
 
     const reading = normalizeOldRecordReading(kind, extracted)
     // No transcription from the AI: keep the PDF's own text so the record is still searchable
@@ -114,34 +118,39 @@ async function readWithAi(input: ReadRequest): Promise<OldRecordAnalyzeResponse>
     return {
       ok: false,
       error: timedOut ? "AI reading timed out. Try Re-read." : "Unexpected error while reading the file.",
+      fileProblem: timedOut,
     }
   }
 }
 
-/** Saves the result on the record. A failure never overwrites an already-completed reading. */
+/**
+ * Saves the result on the record. A failure never overwrites a completed reading, and a new
+ * "unreadable" answer never replaces one either.
+ */
 async function saveResult(
   db: SupabaseClient,
   kind: OldRecordKind,
   recordId: string,
-  result: OldRecordAnalyzeResponse
+  result: OldRecordAnalyzeResponse,
+  attempts: number | null
 ): Promise<boolean> {
   const table = getOldRecordConfig(kind).table
   try {
     if (result.ok && result.reading) {
-      const { data, error } = await db
-        .from(table)
-        .update(oldReadingToColumns(kind, result.reading, result.model ?? null))
-        .eq("id", recordId)
-        .select("id")
-      if (error) console.error(`Old ${kind} reading save failed:`, error.message)
-      return !error && (data?.length ?? 0) > 0
+      const unreadable = Boolean(result.reading.unreadable_reason)
+      const saved = await writeReaderColumns(
+        db,
+        table,
+        recordId,
+        oldReadingToColumns(kind, result.reading, result.model ?? null),
+        readingSaveStatuses(unreadable)
+      )
+      if (!saved.ok) console.error(`Old ${kind} reading save failed:`, saved.error)
+      return saved.ok && (saved.rows > 0 || unreadable)
     }
-    const { error } = await db
-      .from(table)
-      .update(oldFailedReadingColumns(result.error || "AI reading failed"))
-      .eq("id", recordId)
-      .neq("status", "completed")
-    return !error
+    const failure = failedTryUpdate(result.error || "AI reading failed", attempts, Boolean(result.fileProblem))
+    const saved = await writeReaderColumns(db, table, recordId, failure.columns, failure.onlyStatuses)
+    return saved.ok
   } catch (err) {
     console.error(`Old ${kind} reading save error:`, err)
     return false
@@ -149,8 +158,10 @@ async function saveResult(
 }
 
 async function runReading(input: ReadRequest, db: SupabaseClient): Promise<OldRecordAnalyzeResponse> {
+  const table = getOldRecordConfig(input.kind).table
+  const attempts = input.recordId ? await countAiAttempt(db, table, input.recordId) : null
   const result = await readWithAi(input)
-  if (input.recordId) result.saved = await saveResult(db, input.kind, input.recordId, result)
+  if (input.recordId) result.saved = await saveResult(db, input.kind, input.recordId, result, attempts)
   return result
 }
 

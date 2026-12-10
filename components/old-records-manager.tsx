@@ -5,6 +5,7 @@ import { supabase } from "@/lib/supabase/client"
 import { useAuth } from "@/contexts/auth-context"
 import { logNotification } from "@/utils/logNotification"
 import { formatS3Url } from "@/utils/s3-url"
+import { AttachmentViewer } from "@/components/attachment-viewer"
 import {
   buildAiInputFromStoredFile,
   expandReaderSelection,
@@ -16,7 +17,6 @@ import {
 } from "@/lib/attachment-reader"
 import {
   getOldRecordConfig,
-  oldFailedReadingColumns,
   oldReadingToColumns,
   type OldFieldGroup,
   type OldFieldSpec,
@@ -27,6 +27,24 @@ import {
   type OldTableLine,
 } from "@/lib/old-records"
 import { OldRecordReadError, readOldRecordWithAi } from "@/lib/old-records-client"
+import {
+  failedTryUpdate,
+  giveUpColumns,
+  isReviewSchemaMissing,
+  MAX_AI_ATTEMPTS,
+  readingSaveStatuses,
+  writeReaderColumns,
+} from "@/lib/reader-review"
+import {
+  applyVerifyFilter,
+  ReviewPanel,
+  ReviewSchemaBanner,
+  ReviewTag,
+  saveVerification,
+  useReviewColumns,
+  type ReviewFields,
+  type VerifyFilter,
+} from "@/components/reader-review"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -44,6 +62,7 @@ import {
 } from "@/components/ui/alert-dialog"
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -90,7 +109,7 @@ interface QueueItem {
 }
 
 /** One row of old_received_records / old_release_records (kind-specific columns are in the index signature). */
-interface OldRecordRow {
+interface OldRecordRow extends ReviewFields {
   id: string
   batch_id: string | null
   file_name: string
@@ -101,7 +120,6 @@ interface OldRecordRow {
   original_size_bytes: number | null
   stored_size_bytes: number | null
   page_count: number | null
-  status: "processing" | "completed" | "failed"
   document_type: string | null
   documents_found: string[] | null
   line_items: OldLineItem[] | null
@@ -244,6 +262,11 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(25)
   const [docTypes, setDocTypes] = useState<string[]>([])
+  // Whether scripts/46 (Unreadable status + Verified tag) has been run
+  const { reviewColumns, probeReviewColumns } = useReviewColumns(TABLE)
+  const reviewReady = reviewColumns === "ready"
+  const [verifyFilter, setVerifyFilter] = useState<VerifyFilter>("all")
+  const [verifyingId, setVerifyingId] = useState<string | null>(null)
   const fetchSeqRef = useRef(0)
 
   // ----- Upload queue state -----
@@ -253,7 +276,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const pendingRef = useRef<QueueItem[]>([])
   const activeWorkersRef = useRef(0)
-  const batchStatsRef = useRef<Record<string, { total: number; done: number; failed: number }>>({})
+  const batchStatsRef = useRef<Record<string, { total: number; done: number; failed: number; unreadable: number }>>({})
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // ----- Row actions -----
@@ -273,7 +296,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
 
   useEffect(() => {
     setPage(1)
-  }, [debouncedSearch, docTypeFilter, statusFilter, sortKey, pageSize])
+  }, [debouncedSearch, docTypeFilter, statusFilter, verifyFilter, sortKey, pageSize])
 
   const buildFilteredQuery = useCallback(
     (columns: string, withCount: boolean) => {
@@ -287,9 +310,10 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
       }
       if (docTypeFilter !== "all") q = q.eq("document_type", docTypeFilter)
       if (statusFilter !== "all") q = q.eq("status", statusFilter)
+      if (reviewReady) q = applyVerifyFilter(q, verifyFilter)
       return q
     },
-    [TABLE, debouncedSearch, docTypeFilter, statusFilter, searchColumns]
+    [TABLE, debouncedSearch, docTypeFilter, statusFilter, searchColumns, reviewReady, verifyFilter]
   )
 
   const fetchRecords = useCallback(async () => {
@@ -396,11 +420,18 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
       const stats = batchStatsRef.current[batchId]
       if (!stats || stats.done + stats.failed < stats.total) return
       delete batchStatsRef.current[batchId]
-      if (stats.failed === 0) toast.success(`All ${stats.done} file${stats.done === 1 ? "" : "s"} uploaded and read.`)
-      else toast.warning(`${stats.done} of ${stats.total} file(s) read. ${stats.failed} need attention (see the upload list).`)
+      const read = stats.done - stats.unreadable
+      if (stats.failed === 0 && stats.unreadable === 0)
+        toast.success(`All ${read} file${read === 1 ? "" : "s"} uploaded and read.`)
+      else
+        toast.warning(
+          `${read} of ${stats.total} file(s) read.${stats.unreadable ? ` ${stats.unreadable} unreadable.` : ""}${
+            stats.failed ? ` ${stats.failed} need attention.` : ""
+          } See the upload list.`
+        )
       logAction(
         "uploaded",
-        `${cfg.title}: uploaded ${stats.total} file(s) (${stats.done} read by AI, ${stats.failed} failed).`,
+        `${cfg.title}: uploaded ${stats.total} file(s) (${read} read by AI, ${stats.unreadable} unreadable, ${stats.failed} failed).`,
         { batch_id: batchId, ...stats }
       )
     },
@@ -412,6 +443,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
       const { file, sourceZip } = job.source
       let recordId: string | null = null
       let ok = false
+      let unreadable = false
       try {
         updateItem(job.key, { status: "reducing" })
         const prepared = await prepareReaderFile(file)
@@ -454,20 +486,25 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
             images: prepared.aiImages,
             pdfText: prepared.pdfText,
           })
+          unreadable = Boolean(reading.unreadable_reason)
           if (!saved) {
             // Server could not store it: save from the browser instead
-            const { error: updateError } = await supabase
-              .from(TABLE)
-              .update(oldReadingToColumns(kind, reading, model))
-              .eq("id", recordId)
-            if (updateError) throw updateError
+            const res = await writeReaderColumns(
+              supabase,
+              TABLE,
+              recordId,
+              oldReadingToColumns(kind, reading, model),
+              readingSaveStatuses(unreadable)
+            )
+            if (!res.ok) throw new Error(res.error || "Could not save the reading")
           }
           updateItem(job.key, { status: "done", reading })
           ok = true
         } catch (aiErr: any) {
           const message = aiErr?.message || "AI reading failed"
           if (!(aiErr instanceof OldRecordReadError && aiErr.savedByServer)) {
-            await supabase.from(TABLE).update(oldFailedReadingColumns(message)).eq("id", recordId).neq("status", "completed")
+            const failure = failedTryUpdate(message, null, false)
+            await writeReaderColumns(supabase, TABLE, recordId, failure.columns, failure.onlyStatuses)
           }
           updateItem(job.key, { status: "error", error: message, savedWithoutReading: true })
         }
@@ -480,6 +517,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
         if (stats) {
           if (ok) stats.done++
           else stats.failed++
+          if (ok && unreadable) stats.unreadable++
         }
       }
     },
@@ -530,7 +568,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
           status: "queued",
           originalSize: source.file.size,
         }))
-        batchStatsRef.current[batchId] = { total: jobs.length, done: 0, failed: 0 }
+        batchStatsRef.current[batchId] = { total: jobs.length, done: 0, failed: 0, unreadable: 0 }
         setQueue((prev) => [...prev, ...jobs])
         pendingRef.current.push(...jobs)
         toast.info(`Processing ${jobs.length} file${jobs.length === 1 ? "" : "s"}…`)
@@ -550,7 +588,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
     if (item.savedWithoutReading) return
     const stats = batchStatsRef.current[item.batchId]
     if (stats) stats.failed = Math.max(0, stats.failed - 1)
-    else batchStatsRef.current[item.batchId] = { total: 1, done: 0, failed: 0 }
+    else batchStatsRef.current[item.batchId] = { total: 1, done: 0, failed: 0, unreadable: 0 }
     const retry: QueueItem = { ...item, status: "queued", error: undefined }
     updateItem(item.key, { status: "queued", error: undefined })
     pendingRef.current.push(retry)
@@ -596,8 +634,11 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
     if (data) setViewRow((current) => (current?.id === id ? (data as OldRecordRow) : current))
   }
 
-  /** Re-reads one stored file with AI and saves the result. Throws (after marking the row failed) on error. */
-  const rereadCore = async (row: RereadTarget) => {
+  /**
+   * Re-reads one stored file with AI and saves the result. Returns the unreadable reason when the AI
+   * could not read it. Throws (after marking the row failed) on error.
+   */
+  const rereadCore = async (row: RereadTarget): Promise<{ unreadable: string | null }> => {
     try {
       const input = await buildAiInputFromStoredFile(row.file_url, row.file_kind, row.file_name)
       const { reading, model, saved } = await readOldRecordWithAi(kind, {
@@ -608,16 +649,25 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
         images: input.images,
         pdfText: input.text,
       })
+      const unreadable = reading.unreadable_reason
       if (!saved) {
-        const { error } = await supabase.from(TABLE).update(oldReadingToColumns(kind, reading, model)).eq("id", row.id)
-        if (error) throw error
+        const res = await writeReaderColumns(
+          supabase,
+          TABLE,
+          row.id,
+          oldReadingToColumns(kind, reading, model),
+          readingSaveStatuses(Boolean(unreadable))
+        )
+        if (!res.ok) throw new Error(res.error || "Could not save the reading")
       }
       await refreshViewRow(row.id)
+      return { unreadable }
     } catch (err: any) {
       const message = err?.message || "Re-read failed"
       if (!(err instanceof OldRecordReadError && err.savedByServer)) {
         // A failed re-read keeps an existing good reading; only unread rows become "failed"
-        await supabase.from(TABLE).update(oldFailedReadingColumns(message)).eq("id", row.id).neq("status", "completed")
+        const failure = failedTryUpdate(message, null, false)
+        await writeReaderColumns(supabase, TABLE, row.id, failure.columns, failure.onlyStatuses)
       }
       throw new Error(message)
     }
@@ -631,29 +681,35 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
     recoveringRef.current = true
     try {
       const cutoff = new Date(Date.now() - STALE_PROCESSING_MS).toISOString()
-      const { data, error } = await supabase
-        .from(TABLE)
-        .select("id, file_url, file_kind, file_name")
-        .eq("is_deleted", false)
-        .eq("status", "processing")
-        .lt("updated_at", cutoff)
-        .order("created_at", { ascending: true })
-        .limit(100)
+      const loadStuck = (columns: string) =>
+        supabase
+          .from(TABLE)
+          .select(columns)
+          .eq("is_deleted", false)
+          .eq("status", "processing")
+          .lt("updated_at", cutoff)
+          .order("created_at", { ascending: true })
+          .limit(100)
+      let { data, error } = await loadStuck("id, file_url, file_kind, file_name, ai_attempts")
+      if (error && isReviewSchemaMissing(error)) ({ data, error } = await loadStuck("id, file_url, file_kind, file_name"))
       if (error || !data || data.length === 0) return
-      const stuck = data as RereadTarget[]
+      const stuck = data as unknown as (RereadTarget & { ai_attempts?: number | null })[]
       setRecoveringCount(stuck.length)
       let next = 0
       const worker = async () => {
         while (next < stuck.length) {
           const row = stuck[next++]
+          const attempts = Number(row.ai_attempts) || 0
+          // Tried enough already: tag it unreadable instead of asking the AI again
+          const giveUp = attempts >= MAX_AI_ATTEMPTS
           const { data: claimed } = await supabase
             .from(TABLE)
-            .update({ ai_error: null })
+            .update(giveUp ? giveUpColumns(attempts) : { ai_error: null })
             .eq("id", row.id)
             .eq("status", "processing")
             .lt("updated_at", cutoff)
             .select("id")
-          if (claimed && claimed.length > 0) {
+          if (!giveUp && claimed && claimed.length > 0) {
             markRereading(row.id, true)
             try {
               await rereadCore(row)
@@ -681,10 +737,26 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
   }, [])
 
   const rereadRow = async (row: OldRecordRow) => {
+    if (row.is_verified) {
+      if (
+        !window.confirm(
+          `${row.file_name} is verified.\n\nRe-reading replaces the details the AI read and removes the Verified tag. Continue?`
+        )
+      ) {
+        return
+      }
+      const res = await saveVerification(TABLE, row.id, false, { id: null, name: null })
+      if (!res.ok) {
+        toast.error(res.error || "Could not save")
+        return
+      }
+      setViewRow((current) => (current?.id === row.id ? { ...current, ...res.columns } : current))
+    }
     markRereading(row.id, true)
     try {
-      await rereadCore(row)
-      toast.success(`Re-read ${row.file_name}`)
+      const { unreadable } = await rereadCore(row)
+      if (unreadable) toast.warning(`The AI could not read ${row.file_name}: ${unreadable}`)
+      else toast.success(`Re-read ${row.file_name}`)
     } catch (err: any) {
       toast.error(err?.message || "Re-read failed")
     } finally {
@@ -694,22 +766,45 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
     }
   }
 
-  const hasFilters = Boolean(debouncedSearch) || docTypeFilter !== "all" || statusFilter !== "all"
+  const hasFilters =
+    Boolean(debouncedSearch) || docTypeFilter !== "all" || statusFilter !== "all" || (reviewReady && verifyFilter !== "all")
+
+  /** Marks a file verified / unverified after a person checked it against the AI reading. */
+  const toggleVerified = async (row: OldRecordRow, verified: boolean) => {
+    const p = profileRef.current
+    setVerifyingId(row.id)
+    try {
+      const res = await saveVerification(TABLE, row.id, verified, {
+        id: p?.id,
+        name: p?.full_name || [p?.first_name, p?.last_name].filter(Boolean).join(" ") || p?.email || null,
+      })
+      if (!res.ok) {
+        toast.error(res.error || "Could not save")
+        return
+      }
+      setViewRow((current) => (current?.id === row.id ? { ...current, ...res.columns } : current))
+      setRecords((prev) => prev.map((r) => (r.id === row.id ? { ...r, ...res.columns } : r)))
+      toast.success(verified ? "Marked as verified" : "Marked as unverified")
+      logAction(verified ? "verified" : "unverified", `${cfg.title}: ${verified ? "verified" : "unverified"} ${row.file_name}`, {
+        id: row.id,
+        file_url: row.file_url,
+      })
+      scheduleRefresh()
+    } finally {
+      setVerifyingId(null)
+    }
+  }
 
   /** Re-reads every file matching the current search / filters (all pages, up to 5,000). */
   const rereadAllFiltered = async () => {
     if (bulkProgress || totalCount === 0) return
-    const scope = hasFilters ? " matching the current filters" : ""
-    if (
-      !window.confirm(
-        `Re-read ${totalCount} file${totalCount === 1 ? "" : "s"}${scope} with AI?\n\nTheir current readings will be replaced. Keep this tab open until it finishes.`
-      )
-    ) {
-      return
-    }
+    // Verified files are never re-read in bulk; unreadable ones only when that status is picked
     const targets: RereadTarget[] = []
     for (let from = 0; targets.length < 5000; from += 1000) {
-      const { data, error } = await buildFilteredQuery("id, file_url, file_kind, file_name", false)
+      let q = buildFilteredQuery("id, file_url, file_kind, file_name", false)
+      if (statusFilter !== "unreadable") q = q.neq("status", "unreadable")
+      if (reviewReady) q = q.eq("is_verified", false)
+      const { data, error } = await q
         .order("created_at", { ascending: false })
         .order("id", { ascending: true })
         .range(from, from + 999)
@@ -720,7 +815,22 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
       targets.push(...((data || []) as RereadTarget[]))
       if (!data || data.length < 1000) break
     }
-    if (targets.length === 0) return
+    if (targets.length === 0) {
+      toast.info("Nothing to re-read: verified and unreadable files are skipped.")
+      return
+    }
+    const skipped = Math.max(0, totalCount - targets.length)
+    const skippedNote = skipped
+      ? `\n\n${skipped} verified or unreadable file${skipped === 1 ? " is" : "s are"} skipped.`
+      : ""
+    const scope = hasFilters ? " matching the current filters" : ""
+    if (
+      !window.confirm(
+        `Re-read ${targets.length} file${targets.length === 1 ? "" : "s"}${scope} with AI?${skippedNote}\n\nTheir current readings will be replaced. Keep this tab open until it finishes.`
+      )
+    ) {
+      return
+    }
 
     bulkCancelRef.current = false
     let next = 0
@@ -876,6 +986,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
             fetchRecords()
             fetchDocTypes()
             recoverStuckRows()
+            probeReviewColumns()
           }}
           variant="outline"
           disabled={loading}
@@ -884,6 +995,8 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
           Refresh
         </Button>
       </div>
+
+      {!tableMissing && reviewColumns === "missing" && <ReviewSchemaBanner />}
 
       {tableMissing && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 flex gap-3">
@@ -1005,7 +1118,12 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                           </>
                         )}
                       </div>
-                      {item.status === "done" && item.reading && (
+                      {item.status === "done" && item.reading?.unreadable_reason && (
+                        <div className="text-xs text-amber-700 mt-0.5">
+                          Unreadable: {item.reading.unreadable_reason} (the AI will not read it again on its own)
+                        </div>
+                      )}
+                      {item.status === "done" && item.reading && !item.reading.unreadable_reason && (
                         <div className="text-xs text-slate-700 mt-0.5">{queueSummary(item.reading)}</div>
                       )}
                       {item.status === "error" && (
@@ -1023,20 +1141,27 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                           Retry
                         </Button>
                       )}
-                      <Badge
-                        variant="outline"
-                        className={
-                          item.status === "done"
-                            ? "border-emerald-300 bg-emerald-50 text-emerald-700"
-                            : item.status === "error"
-                              ? "border-red-300 bg-red-50 text-red-700"
-                              : "border-indigo-200 bg-indigo-50 text-indigo-700"
-                        }
-                      >
-                        {busy && item.status !== "queued" && <Loader2 className="h-3 w-3 mr-1 animate-spin" />}
-                        {item.status === "done" && <CheckCircle2 className="h-3 w-3 mr-1" />}
-                        {STATUS_LABEL[item.status]}
-                      </Badge>
+                      {item.status === "done" && item.reading?.unreadable_reason ? (
+                        <Badge variant="outline" className="border-amber-300 bg-amber-50 text-amber-800">
+                          <AlertTriangle className="h-3 w-3 mr-1" />
+                          Unreadable
+                        </Badge>
+                      ) : (
+                        <Badge
+                          variant="outline"
+                          className={
+                            item.status === "done"
+                              ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                              : item.status === "error"
+                                ? "border-red-300 bg-red-50 text-red-700"
+                                : "border-indigo-200 bg-indigo-50 text-indigo-700"
+                          }
+                        >
+                          {busy && item.status !== "queued" && <Loader2 className="h-3 w-3 mr-1 animate-spin" />}
+                          {item.status === "done" && <CheckCircle2 className="h-3 w-3 mr-1" />}
+                          {STATUS_LABEL[item.status]}
+                        </Badge>
+                      )}
                     </div>
                   </div>
                 )
@@ -1084,9 +1209,22 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                 <SelectItem value="all">All statuses</SelectItem>
                 <SelectItem value="completed">Read</SelectItem>
                 <SelectItem value="processing">Reading</SelectItem>
+                <SelectItem value="unreadable">Unreadable</SelectItem>
                 <SelectItem value="failed">Failed</SelectItem>
               </SelectContent>
             </Select>
+            {reviewReady && (
+              <Select value={verifyFilter} onValueChange={(v) => setVerifyFilter(v as VerifyFilter)}>
+                <SelectTrigger className="w-[11rem] bg-white">
+                  <SelectValue placeholder="Verified" />
+                </SelectTrigger>
+                <SelectContent className="bg-white">
+                  <SelectItem value="all">Verified & unverified</SelectItem>
+                  <SelectItem value="verified">Verified</SelectItem>
+                  <SelectItem value="unverified">Unverified</SelectItem>
+                </SelectContent>
+              </Select>
+            )}
             <Select value={sortKey} onValueChange={(v) => setSortKey(v as SortKey)}>
               <SelectTrigger className="w-[12rem] bg-white">
                 <SelectValue placeholder="Sort" />
@@ -1106,6 +1244,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                   setSearch("")
                   setDocTypeFilter("all")
                   setStatusFilter("all")
+                  setVerifyFilter("all")
                 }}
               >
                 <X className="h-4 w-4 mr-1" />
@@ -1140,10 +1279,10 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
               className="h-8 border-indigo-200 text-indigo-700 hover:bg-indigo-50"
               onClick={rereadAllFiltered}
               disabled={totalCount === 0 || tableMissing || isProcessing}
-              title="Read every file in this list again with the latest AI rules"
+              title="Read every file in this list again with the latest AI rules (verified and unreadable files are skipped)"
             >
               <Sparkles className="h-4 w-4 mr-1.5" />
-              Re-read {hasFilters ? "filtered" : "all"} ({totalCount})
+              Re-read {hasFilters ? "filtered" : "all"}
             </Button>
           )}
         </div>
@@ -1231,6 +1370,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                           <span className="text-slate-400">—</span>
                         )}
                         {others.length > 0 && <div className="text-[11px] text-slate-500 mt-1">+ {others.join(", ")}</div>}
+                        <ReviewTag row={row} reviewReady={reviewReady} onClick={() => setViewRow(row)} />
                       </td>
                       {cfg.tableColumns.map((col) => {
                         const lines = col.lines.map((line, i) => renderLine(row, line, i)).filter(Boolean)
@@ -1257,6 +1397,11 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                           <span className="text-xs text-red-600">
                             <AlertCircle className="h-3.5 w-3.5 inline mr-1" />
                             {row.ai_error || "AI reading failed"}
+                          </span>
+                        ) : row.status === "unreadable" ? (
+                          <span className="text-xs text-amber-700">
+                            <AlertTriangle className="h-3.5 w-3.5 inline mr-1" />
+                            {row.unreadable_reason || "The AI could not read this file."}
                           </span>
                         ) : (
                           <p className="text-xs text-slate-700 line-clamp-3" title={row.ai_summary || ""}>
@@ -1391,18 +1536,15 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                 </DialogTitle>
               </DialogHeader>
               <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
-                <div className="lg:col-span-3 rounded-lg border bg-slate-100 overflow-hidden">
-                  {viewRow.file_kind === "pdf" ? (
-                    <iframe
-                      src={`${formatS3Url(viewRow.file_url)}#view=FitH`}
-                      title={viewRow.file_name}
-                      className="w-full h-[72vh] bg-white"
-                    />
-                  ) : (
-                    <div className="h-[72vh] overflow-auto flex items-start justify-center p-2">
-                      <img src={formatS3Url(viewRow.file_url)} alt={viewRow.file_name} className="max-w-full h-auto" />
-                    </div>
-                  )}
+                <div className="lg:col-span-3 min-w-0">
+                  <AttachmentViewer
+                    key={viewRow.id}
+                    src={formatS3Url(viewRow.file_url)}
+                    storageKey={viewRow.file_url}
+                    fileKind={viewRow.file_kind}
+                    fileName={viewRow.file_name}
+                    className="h-[72vh]"
+                  />
                 </div>
                 <div className="lg:col-span-2 space-y-4">
                   <div className="flex flex-wrap gap-2">
@@ -1438,11 +1580,18 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                     )}
                   </div>
 
-                  {viewRow.status === "failed" && (
-                    <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700">
-                      AI reading failed: {viewRow.ai_error || "unknown error"}
-                    </div>
-                  )}
+                  <ReviewPanel
+                    row={viewRow}
+                    reviewReady={reviewReady}
+                    readingNow={
+                      rereadingIds.has(viewRow.id) ||
+                      (viewRow.status === "processing" &&
+                        Date.now() - new Date(viewRow.updated_at || viewRow.created_at).getTime() < STALE_PROCESSING_MS)
+                    }
+                    interrupted={viewRow.status === "processing"}
+                    verifying={verifyingId === viewRow.id}
+                    onVerify={(verified) => toggleVerified(viewRow, verified)}
+                  />
 
                   <div className="rounded-lg border bg-indigo-50/60 p-3">
                     <div className="text-xs font-semibold uppercase tracking-wide text-indigo-700 mb-1 flex items-center gap-1">
