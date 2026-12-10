@@ -36,6 +36,7 @@ import {
   ScanText,
   Inbox,
   Send,
+  Split,
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -358,6 +359,14 @@ export function DashboardHeader() {
         description: "Past commission slips & release deposit slips read by AI",
         href: (slug) => `/dashboard/${slug}/old-releases`,
         icon: Send,
+        roles: ["super_admin", "admin", "secretary"],
+        group: "commissions",
+      },
+      {
+        label: "Split Commissions",
+        description: "Split commission records from LR App",
+        href: (slug) => `/dashboard/${slug}/split-commissions`,
+        icon: Split,
         roles: ["super_admin", "admin", "secretary"],
         group: "commissions",
       },

@@ -3,7 +3,7 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Users, Banknote, Building2, Calculator, ClipboardList, Eye, ShoppingCart, Contact, Receipt, ShieldCheck, Layers, FileCheck2, ScanText, Inbox, Send } from "lucide-react"
+import { Users, Banknote, Building2, Calculator, ClipboardList, Eye, ShoppingCart, Contact, Receipt, ShieldCheck, Layers, FileCheck2, ScanText, Inbox, Send, Split } from "lucide-react"
 import Link from "next/link"
 import type { UserRole } from "@/types/auth"
 import { useAuth } from "@/contexts/auth-context"
@@ -71,6 +71,16 @@ export function DashboardMenuCards({ userRole }: DashboardMenuCardsProps) {
             bgColor: "bg-fuchsia-50/80 border-fuchsia-200",
             badge: "AI",
             badgeColor: "bg-fuchsia-100 text-fuchsia-800",
+          },
+          {
+            title: "Split Commissions",
+            description: "Split commission records from LR App with the sale, agent and handler",
+            icon: Split,
+            href: "/dashboard/super-admin/split-commissions",
+            color: "from-cyan-500 to-sky-600",
+            bgColor: "bg-cyan-50/80 border-cyan-200",
+            badge: "LR App",
+            badgeColor: "bg-cyan-100 text-cyan-800",
           },
           {
             title: "Purchases Records",
@@ -275,6 +285,16 @@ export function DashboardMenuCards({ userRole }: DashboardMenuCardsProps) {
             badgeColor: "bg-fuchsia-100 text-fuchsia-800",
           },
           {
+            title: "Split Commissions",
+            description: "Split commission records from LR App with the sale, agent and handler",
+            icon: Split,
+            href: "/dashboard/admin/split-commissions",
+            color: "from-cyan-500 to-sky-600",
+            bgColor: "bg-cyan-50/80 border-cyan-200",
+            badge: "LR App",
+            badgeColor: "bg-cyan-100 text-cyan-800",
+          },
+          {
             title: "Commission Generator",
             description: "Track sales and calculate commissions",
             icon: Calculator,
@@ -347,6 +367,16 @@ export function DashboardMenuCards({ userRole }: DashboardMenuCardsProps) {
             bgColor: "bg-fuchsia-50/80 border-fuchsia-200",
             badge: "AI",
             badgeColor: "bg-fuchsia-100 text-fuchsia-800",
+          },
+          {
+            title: "Split Commissions",
+            description: "Split commission records from LR App with the sale, agent and handler",
+            icon: Split,
+            href: "/dashboard/secretary/split-commissions",
+            color: "from-cyan-500 to-sky-600",
+            bgColor: "bg-cyan-50/80 border-cyan-200",
+            badge: "LR App",
+            badgeColor: "bg-cyan-100 text-cyan-800",
           },
           {
             title: "Purchases Records",
