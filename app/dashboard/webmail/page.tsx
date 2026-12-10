@@ -240,6 +240,7 @@ const LABEL_COLOR_KEYS = Object.keys(LABEL_COLOR_MAP)
 
 export default function HostingerWebmailPage() {
   const { user, profile, loading: authLoading } = useAuth()
+  const userId = user?.id ?? null
 
   // Access check
   const [checkingAccess, setCheckingAccess] = useState(true)
@@ -429,10 +430,11 @@ export default function HostingerWebmailPage() {
     setLabelPickerOpen(false)
   }, [selectedUid, activeFolder])
 
-  // 1. Verify access to Hostinger Webmail
+  // 1. Verify access to Hostinger Webmail. Keyed on the user id (not the user object) and
+  // only the first check shows the full-page loader, so returning to the tab doesn't reload.
   useEffect(() => {
     if (authLoading) return
-    if (!user) {
+    if (!userId) {
       setCheckingAccess(false)
       setHasAccess(false)
       return
@@ -440,7 +442,6 @@ export default function HostingerWebmailPage() {
 
     let cancelled = false
     const check = async () => {
-      setCheckingAccess(true)
       try {
         const headers = await getAuthHeaders()
         const res = await fetch("/api/webmail/access", { headers })
@@ -460,7 +461,7 @@ export default function HostingerWebmailPage() {
     return () => {
       cancelled = true
     }
-  }, [authLoading, user, getAuthHeaders])
+  }, [authLoading, userId, getAuthHeaders])
 
   // 2. Fetch folders
   const fetchFolders = useCallback(async () => {

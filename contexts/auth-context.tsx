@@ -34,6 +34,28 @@ function readCachedProfile(authUserId: string): UserProfile | null {
   return null
 }
 
+function sameJson(a: unknown, b: unknown): boolean {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b)
+  } catch {
+    return false
+  }
+}
+
+/** Identity fields of the auth user; timestamps that change on a token refresh are ignored. */
+function userIdentity(u: User) {
+  return {
+    id: u.id,
+    email: u.email,
+    phone: u.phone,
+    role: u.role,
+    aud: u.aud,
+    email_confirmed_at: u.email_confirmed_at,
+    app_metadata: u.app_metadata,
+    user_metadata: u.user_metadata,
+  }
+}
+
 function writeCachedProfile(profile: UserProfile | null) {
   if (typeof window === "undefined") return
   try {
@@ -52,9 +74,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<UserProfile | null>(null)
   const [loading, setLoading] = useState(true)
   const initializedRef = useRef(false)
+  const userRef = useRef<User | null>(null)
   const profileRef = useRef<UserProfile | null>(null)
 
+  // Supabase re-emits SIGNED_IN / TOKEN_REFRESHED when a browser tab regains focus. Keep the
+  // same user/profile object when nothing changed, so pages keyed on them don't reload.
+  const updateUserState = (nextUser: User | null) => {
+    const prev = userRef.current
+    if (prev === nextUser) return
+    if (prev && nextUser && sameJson(userIdentity(prev), userIdentity(nextUser))) return
+    userRef.current = nextUser
+    setUser(nextUser)
+  }
+
   const updateProfileState = (nextProfile: UserProfile | null) => {
+    const prev = profileRef.current
+    if (prev === nextProfile) return
+    if (prev && nextProfile && sameJson(prev, nextProfile)) return
     profileRef.current = nextProfile
     setProfile(nextProfile)
     writeCachedProfile(nextProfile)
@@ -90,13 +126,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } = await supabase.auth.getUser()
 
       if (authUser) {
-        setUser(authUser)
+        updateUserState(authUser)
         const userProfile = await fetchProfile(authUser.id)
         if (userProfile) {
           updateProfileState(userProfile)
         }
       } else {
-        setUser(null)
+        updateUserState(null)
         updateProfileState(null)
       }
     } catch (error) {
@@ -125,7 +161,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!mounted) return
 
         if (session?.user) {
-          setUser(session.user)
+          updateUserState(session.user)
 
           // Hydrate cached profile immediately for zero-flicker refresh
           const cached = readCachedProfile(session.user.id)
@@ -151,7 +187,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             updateProfileState(userProfile)
           }
         } else {
-          setUser(null)
+          updateUserState(null)
           updateProfileState(null)
         }
       } catch (error) {
@@ -186,7 +222,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (event === "SIGNED_OUT" || !session?.user) {
-        setUser(null)
+        updateUserState(null)
         updateProfileState(null)
         if (!initializedRef.current) {
           initializedRef.current = true
@@ -197,16 +233,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       // SIGNED_IN, TOKEN_REFRESHED, USER_UPDATED
       const authedUser = session.user
-      setUser(authedUser)
+      updateUserState(authedUser)
 
-      const sameUserCached =
-        profileRef.current?.auth_user_id === authedUser.id
-          ? profileRef.current
-          : readCachedProfile(authedUser.id)
-
-      if (sameUserCached) {
-        profileRef.current = sameUserCached
-        setProfile(sameUserCached)
+      // A different user (or none yet): show their cached profile while the fresh one loads
+      if (profileRef.current?.auth_user_id !== authedUser.id) {
+        const cached = readCachedProfile(authedUser.id)
+        if (cached) {
+          profileRef.current = cached
+          setProfile(cached)
+        }
       }
 
       deferredTimer = setTimeout(async () => {
@@ -245,7 +280,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (data.user) {
-        setUser(data.user)
+        updateUserState(data.user)
         const userProfile = await fetchProfile(data.user.id)
         if (userProfile) {
           updateProfileState(userProfile)
@@ -267,7 +302,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = async () => {
     await supabase.auth.signOut()
-    setUser(null)
+    updateUserState(null)
     updateProfileState(null)
   }
 
