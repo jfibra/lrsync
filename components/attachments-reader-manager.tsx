@@ -51,6 +51,13 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
+import {
+  applyAreaFilter,
+  AreaBadge,
+  AreaFilterSelect,
+  UploaderAreaNote,
+  useReaderAreas,
+} from "@/components/reader-area"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
@@ -148,6 +155,7 @@ interface ReadingRow extends ReviewFields {
   uploaded_by: string | null
   uploaded_by_name: string | null
   uploaded_by_role: string | null
+  assigned_area?: string | null
   created_at: string
   updated_at: string
   // LR sale link (scripts/44); undefined until that migration is run
@@ -257,6 +265,8 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   const [search, setSearch] = useState("")
   const [debouncedSearch, setDebouncedSearch] = useState("")
   const [docTypeFilter, setDocTypeFilter] = useState("all")
+  const [areaFilter, setAreaFilter] = useState("all")
+  const { areas: areaOptions, hasNoArea, reload: reloadAreas } = useReaderAreas(TABLE)
   const [statusFilter, setStatusFilter] = useState("all")
   const [sortKey, setSortKey] = useState<SortKey>("newest")
   const [page, setPage] = useState(1)
@@ -353,7 +363,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
 
   useEffect(() => {
     setPage(1)
-  }, [debouncedSearch, docTypeFilter, statusFilter, saleFilter, verifyFilter, sortKey, pageSize])
+  }, [debouncedSearch, docTypeFilter, areaFilter, statusFilter, saleFilter, verifyFilter, sortKey, pageSize])
 
   const buildFilteredQuery = useCallback(
     (columns: string, withCount: boolean) => {
@@ -378,6 +388,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
             "tin",
             "ai_summary",
             "uploaded_by_name",
+            "assigned_area",
             ...(saleReady ? ["lr_agent_name", "lr_sales_id", "lr_client_name"] : []),
           ]
             .map((col) => `${col}.ilike.${s}`)
@@ -385,6 +396,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
         )
       }
       if (docTypeFilter !== "all") q = q.eq("document_type", docTypeFilter)
+      q = applyAreaFilter(q, areaFilter)
       if (statusFilter !== "all") q = q.eq("status", statusFilter)
       if (saleReady && saleFilter !== "all") {
         if (saleFilter === "unchecked") q = q.is("sale_match_status", null).not("buyer_name", "is", null)
@@ -394,7 +406,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
       if (reviewReady) q = applyVerifyFilter(q, verifyFilter)
       return q
     },
-    [debouncedSearch, docTypeFilter, statusFilter, saleFilter, saleReady, reviewReady, verifyFilter, folderReady]
+    [debouncedSearch, docTypeFilter, areaFilter, statusFilter, saleFilter, saleReady, reviewReady, verifyFilter, folderReady]
   )
 
   const fetchRecords = useCallback(async () => {
@@ -462,12 +474,15 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   fetchRecordsRef.current = fetchRecords
   const fetchDocTypesRef = useRef(fetchDocTypes)
   fetchDocTypesRef.current = fetchDocTypes
+  const reloadAreasRef = useRef(reloadAreas)
+  reloadAreasRef.current = reloadAreas
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
     refreshTimerRef.current = setTimeout(() => {
       fetchRecordsRef.current()
       fetchDocTypesRef.current()
+      reloadAreasRef.current()
     }, 800)
   }, [])
 
@@ -1221,6 +1236,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
   const hasFilters =
     Boolean(debouncedSearch) ||
     docTypeFilter !== "all" ||
+    areaFilter !== "all" ||
     statusFilter !== "all" ||
     (saleReady && saleFilter !== "all") ||
     (reviewReady && verifyFilter !== "all")
@@ -1422,6 +1438,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
               Multiple files allowed · ZIPs are unzipped automatically · Images are compressed to JPEG and large PDFs
               are optimized before upload · Each file is read by AI
             </p>
+            <UploaderAreaNote area={profile?.assigned_area} />
             <div className="flex flex-wrap justify-center gap-2 pt-1">
               <Button
                 type="button"
@@ -1630,6 +1647,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                 ))}
               </SelectContent>
             </Select>
+            <AreaFilterSelect value={areaFilter} onChange={setAreaFilter} areas={areaOptions} hasNoArea={hasNoArea} />
             <Select value={statusFilter} onValueChange={setStatusFilter}>
               <SelectTrigger className="w-[10rem] bg-white">
                 <SelectValue placeholder="Status" />
@@ -1687,6 +1705,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                 onClick={() => {
                   setSearch("")
                   setDocTypeFilter("all")
+                  setAreaFilter("all")
                   setStatusFilter("all")
                   setSaleFilter("all")
                   setVerifyFilter("all")
@@ -1905,6 +1924,7 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
                       </td>
                       <td className="px-3 py-3 whitespace-nowrap">
                         <div className="text-slate-800 text-xs font-medium">{row.uploaded_by_name || "—"}</div>
+                        <AreaBadge area={row.assigned_area} />
                         <div className="text-xs text-slate-500">{formatDateTime(row.created_at)}</div>
                       </td>
                       <td className="px-4 py-3">
@@ -2280,7 +2300,9 @@ export function AttachmentsReaderManager({ role }: AttachmentsReaderManagerProps
 
                   <div className="text-xs text-slate-500 space-y-0.5 border-t pt-3">
                     <div>
-                      Uploaded by {viewRow.uploaded_by_name || "—"} · {formatDateTime(viewRow.created_at)}
+                      Uploaded by {viewRow.uploaded_by_name || "—"}
+                      {viewRow.assigned_area ? ` · ${viewRow.assigned_area} area` : " · No area"} ·{" "}
+                      {formatDateTime(viewRow.created_at)}
                     </div>
                     <div>
                       Size {formatBytes(viewRow.stored_size_bytes)}

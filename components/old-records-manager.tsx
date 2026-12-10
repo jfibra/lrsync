@@ -57,6 +57,13 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
+import {
+  applyAreaFilter,
+  AreaBadge,
+  AreaFilterSelect,
+  UploaderAreaNote,
+  useReaderAreas,
+} from "@/components/reader-area"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
@@ -143,6 +150,7 @@ interface OldRecordRow extends ReviewFields {
   analyzed_at: string | null
   uploaded_by: string | null
   uploaded_by_name: string | null
+  assigned_area?: string | null
   created_at: string
   updated_at: string
   [column: string]: unknown
@@ -255,6 +263,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
       "document_type",
       "ai_summary",
       "uploaded_by_name",
+      "assigned_area",
       "raw_text",
       ...cfg.fields.filter((f) => f.type === "text").map((f) => f.key),
       ...cfg.extraSearchColumns,
@@ -270,6 +279,8 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
   const [search, setSearch] = useState("")
   const [debouncedSearch, setDebouncedSearch] = useState("")
   const [docTypeFilter, setDocTypeFilter] = useState("all")
+  const [areaFilter, setAreaFilter] = useState("all")
+  const { areas: areaOptions, hasNoArea, reload: reloadAreas } = useReaderAreas(TABLE)
   const [statusFilter, setStatusFilter] = useState("all")
   const [sortKey, setSortKey] = useState<SortKey>("newest")
   const [page, setPage] = useState(1)
@@ -319,7 +330,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
 
   useEffect(() => {
     setPage(1)
-  }, [debouncedSearch, docTypeFilter, statusFilter, verifyFilter, sortKey, pageSize])
+  }, [debouncedSearch, docTypeFilter, areaFilter, statusFilter, verifyFilter, sortKey, pageSize])
 
   const buildFilteredQuery = useCallback(
     (columns: string, withCount: boolean) => {
@@ -333,11 +344,12 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
         q = q.or(columns.map((col) => `${col}.ilike.${s}`).join(","))
       }
       if (docTypeFilter !== "all") q = q.eq("document_type", docTypeFilter)
+      q = applyAreaFilter(q, areaFilter)
       if (statusFilter !== "all") q = q.eq("status", statusFilter)
       if (reviewReady) q = applyVerifyFilter(q, verifyFilter)
       return q
     },
-    [TABLE, debouncedSearch, docTypeFilter, statusFilter, searchColumns, reviewReady, verifyFilter, folderReady]
+    [TABLE, debouncedSearch, docTypeFilter, areaFilter, statusFilter, searchColumns, reviewReady, verifyFilter, folderReady]
   )
 
   const fetchRecords = useCallback(async () => {
@@ -402,12 +414,15 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
   fetchRecordsRef.current = fetchRecords
   const fetchDocTypesRef = useRef(fetchDocTypes)
   fetchDocTypesRef.current = fetchDocTypes
+  const reloadAreasRef = useRef(reloadAreas)
+  reloadAreasRef.current = reloadAreas
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
     refreshTimerRef.current = setTimeout(() => {
       fetchRecordsRef.current()
       fetchDocTypesRef.current()
+      reloadAreasRef.current()
     }, 800)
   }, [])
 
@@ -844,7 +859,11 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
   }
 
   const hasFilters =
-    Boolean(debouncedSearch) || docTypeFilter !== "all" || statusFilter !== "all" || (reviewReady && verifyFilter !== "all")
+    Boolean(debouncedSearch) ||
+    docTypeFilter !== "all" ||
+    areaFilter !== "all" ||
+    statusFilter !== "all" ||
+    (reviewReady && verifyFilter !== "all")
 
   /** Marks a file verified / unverified after a person checked it against the AI reading. */
   const toggleVerified = async (row: OldRecordRow, verified: boolean) => {
@@ -1173,6 +1192,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                 : "Commission vouchers / slips, deposit slips"}{" "}
               · Multiple files · ZIPs are unzipped · Files are compressed before upload · Each file is read by AI
             </p>
+            <UploaderAreaNote area={profile?.assigned_area} />
             <div className="flex flex-wrap justify-center gap-2 pt-1">
               <Button
                 type="button"
@@ -1364,6 +1384,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                 ))}
               </SelectContent>
             </Select>
+            <AreaFilterSelect value={areaFilter} onChange={setAreaFilter} areas={areaOptions} hasNoArea={hasNoArea} />
             <Select value={statusFilter} onValueChange={setStatusFilter}>
               <SelectTrigger className="w-[10rem] bg-white">
                 <SelectValue placeholder="Status" />
@@ -1406,6 +1427,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                 onClick={() => {
                   setSearch("")
                   setDocTypeFilter("all")
+                  setAreaFilter("all")
                   setStatusFilter("all")
                   setVerifyFilter("all")
                 }}
@@ -1584,6 +1606,7 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
                       </td>
                       <td className="px-3 py-3 whitespace-nowrap">
                         <div className="text-slate-800 text-xs font-medium">{row.uploaded_by_name || "—"}</div>
+                        <AreaBadge area={row.assigned_area} />
                         <div className="text-xs text-slate-500">{formatDateTime(row.created_at)}</div>
                       </td>
                       <td className="px-4 py-3">
@@ -1879,7 +1902,9 @@ export function OldRecordsManager({ kind, role }: OldRecordsManagerProps) {
 
                   <div className="text-xs text-slate-500 space-y-0.5 border-t pt-3">
                     <div>
-                      Uploaded by {viewRow.uploaded_by_name || "—"} · {formatDateTime(viewRow.created_at)}
+                      Uploaded by {viewRow.uploaded_by_name || "—"}
+                      {viewRow.assigned_area ? ` · ${viewRow.assigned_area} area` : " · No area"} ·{" "}
+                      {formatDateTime(viewRow.created_at)}
                     </div>
                     <div>
                       Size {formatBytes(viewRow.stored_size_bytes)}
