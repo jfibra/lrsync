@@ -11,7 +11,7 @@ import { useAuth } from "@/contexts/auth-context"
 import { supabase } from "@/lib/supabase/client"
 import { logNotification } from "@/utils/logNotification"
 import { v4 as uuidv4 } from "uuid"
-import { Mail, FileCheck, Eye } from "lucide-react"
+import { Mail, FileCheck, Eye, AlertTriangle } from "lucide-react"
 import type { ExpenseRequestRecord } from "@/components/add-expense-request-modal"
 import {
   ExpenseInvoiceDocument,
@@ -19,6 +19,82 @@ import {
   type ExpenseInvoiceItem,
   type ExpenseInvoiceRecord,
 } from "@/components/expense-invoice-document"
+
+/** A selected item that is already on an expense voucher (not deleted). */
+interface ExistingVoucherLink {
+  requestId: string
+  itemName: string
+  vouchers: { invoice_number: string; status: string | null }[]
+}
+
+const VOUCHER_STATUS_LABEL: Record<string, string> = {
+  pending_approval: "awaiting approval",
+  approved: "approved",
+  rejected: "rejected",
+  converted: "converted to purchase",
+}
+
+/**
+ * Finds selected items that already have a voucher: listed on a voucher that is not deleted, or
+ * still pointing at one.
+ */
+async function findExistingVoucherLinks(requests: ExpenseRequestRecord[]): Promise<ExistingVoucherLink[]> {
+  const ids = requests.map((r) => r.id).filter(Boolean)
+  if (ids.length === 0) return []
+  const [vouchersRes, rowsRes] = await Promise.all([
+    supabase
+      .from("expense_request_invoices")
+      .select("id, invoice_number, status, expense_request_ids")
+      .eq("is_deleted", false)
+      .overlaps("expense_request_ids", ids),
+    supabase.from("expense_requests").select("id, expense_invoice_id").in("id", ids),
+  ])
+  if (vouchersRes.error) throw vouchersRes.error
+  const vouchers = (vouchersRes.data || []) as {
+    id: string
+    invoice_number: string
+    status: string | null
+    expense_request_ids: string[] | null
+  }[]
+  // Vouchers that items still point at but whose list does not include them
+  const pointedIds = Array.from(
+    new Set(((rowsRes.data || []) as { expense_invoice_id: string | null }[]).map((r) => r.expense_invoice_id).filter(Boolean))
+  ).filter((id) => !vouchers.some((v) => v.id === id)) as string[]
+  if (pointedIds.length > 0) {
+    const { data } = await supabase
+      .from("expense_request_invoices")
+      .select("id, invoice_number, status, expense_request_ids")
+      .eq("is_deleted", false)
+      .in("id", pointedIds)
+    vouchers.push(...((data || []) as typeof vouchers))
+  }
+  const pointing = new Map(
+    ((rowsRes.data || []) as { id: string; expense_invoice_id: string | null }[]).map((r) => [r.id, r.expense_invoice_id])
+  )
+  const links: ExistingVoucherLink[] = []
+  for (const req of requests) {
+    const on = vouchers.filter((v) => (v.expense_request_ids || []).includes(req.id) || pointing.get(req.id) === v.id)
+    if (on.length > 0) {
+      links.push({
+        requestId: req.id,
+        itemName: req.item_name || req.name || "Item",
+        vouchers: on.map((v) => ({ invoice_number: v.invoice_number, status: v.status })),
+      })
+    }
+  }
+  return links
+}
+
+function describeLinks(links: ExistingVoucherLink[]): string {
+  return links
+    .map(
+      (l) =>
+        `• ${l.itemName}: ${l.vouchers
+          .map((v) => `#${v.invoice_number} (${VOUCHER_STATUS_LABEL[v.status || ""] || v.status || "pending"})`)
+          .join(", ")}`
+    )
+    .join("\n")
+}
 
 interface CreateExpenseInvoiceModalProps {
   open: boolean
@@ -35,8 +111,10 @@ export function CreateExpenseInvoiceModal({
   categoriesMap,
   onInvoiceCreated,
 }: CreateExpenseInvoiceModalProps) {
-  const { profile } = useAuth()
+  const { profile, user } = useAuth()
   const [saving, setSaving] = useState(false)
+  // Selected items that already have a voucher (shown as a warning; creating again needs a confirm)
+  const [existingLinks, setExistingLinks] = useState<ExistingVoucherLink[]>([])
   const [sendingEmail, setSendingEmail] = useState(false)
   const [showPreview, setShowPreview] = useState(true)
 
@@ -95,6 +173,10 @@ export function CreateExpenseInvoiceModal({
     }
 
     initInvoiceFields()
+    setExistingLinks([])
+    findExistingVoucherLinks(selectedRequests)
+      .then(setExistingLinks)
+      .catch((err) => console.warn("Could not check for existing vouchers:", err))
   }, [open, selectedRequests])
 
   const invoiceItems: ExpenseInvoiceItem[] = selectedRequests.map((req) => {
@@ -177,7 +259,27 @@ export function CreateExpenseInvoiceModal({
       setSaving(true)
     }
 
+    // Set once the voucher is saved: anything failing after that must not invite a second "Create"
+    let savedVoucherNumber: string | null = null
     try {
+      // Fresh check (e.g. this dialog already created a voucher for these items)
+      let links: ExistingVoucherLink[] = []
+      try {
+        links = await findExistingVoucherLinks(selectedRequests)
+        setExistingLinks(links)
+      } catch (checkErr) {
+        console.warn("Could not check for existing vouchers:", checkErr)
+      }
+      if (
+        links.length > 0 &&
+        !window.confirm(
+          `${links.length} of the selected item(s) already have an expense voucher:\n\n${describeLinks(links)}\n\n` +
+            "Creating another voucher makes a duplicate for these items. Create it anyway?"
+        )
+      ) {
+        return
+      }
+
       const approvalToken = uuidv4().replace(/-/g, "") + uuidv4().replace(/-/g, "")
       const requestIds = selectedRequests.map((r) => r.id)
 
@@ -222,6 +324,7 @@ export function CreateExpenseInvoiceModal({
       if (createError || !createdInvoice) {
         throw new Error(createError?.message || "Failed to save expense invoice")
       }
+      savedVoucherNumber = createdInvoice.invoice_number
 
       // Link all selected expense_requests to this invoice
       const { error: linkError } = await supabase
@@ -346,7 +449,18 @@ export function CreateExpenseInvoiceModal({
       onInvoiceCreated()
     } catch (error: any) {
       console.error("Error creating expense invoice:", error)
-      alert("Error creating expense invoice: " + (error?.message || "Please try again."))
+      if (savedVoucherNumber) {
+        // The voucher exists: close and refresh so it is not created twice
+        alert(
+          `Expense Voucher #${savedVoucherNumber} was created, but a later step failed: ${
+            error?.message || "unknown error"
+          }.\n\nDo not create it again. If it was not emailed, use Send Email on the Expense Vouchers & Approvals tab.`
+        )
+        onOpenChange(false)
+        onInvoiceCreated()
+      } else {
+        alert("Error creating expense invoice: " + (error?.message || "Please try again."))
+      }
     } finally {
       setSaving(false)
       setSendingEmail(false)
@@ -364,6 +478,35 @@ export function CreateExpenseInvoiceModal({
             Bundle the selected itemized expense requests into an official expense voucher for signature approval by Sir Anthony Leuterio (<strong>mindworth@gmail.com</strong>).
           </p>
         </DialogHeader>
+
+        {existingLinks.length > 0 && (
+          <div className="flex items-start gap-2.5 rounded-xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+            <div className="space-y-1">
+              <p className="font-semibold">
+                {existingLinks.length} of the selected item{existingLinks.length === 1 ? "" : "s"} already{" "}
+                {existingLinks.length === 1 ? "has" : "have"} an expense voucher:
+              </p>
+              <ul className="list-disc pl-5 text-xs">
+                {existingLinks.map((l) => (
+                  <li key={l.requestId}>
+                    <strong>{l.itemName}</strong>:{" "}
+                    {l.vouchers
+                      .map(
+                        (v) =>
+                          `#${v.invoice_number} (${VOUCHER_STATUS_LABEL[v.status || ""] || v.status || "pending"})`
+                      )
+                      .join(", ")}
+                  </li>
+                ))}
+              </ul>
+              <p className="text-xs">
+                You can still create a new voucher, but it will be a duplicate for these items. If the old voucher is
+                no longer needed, delete it on the Expense Vouchers &amp; Approvals tab instead.
+              </p>
+            </div>
+          </div>
+        )}
 
         <div className="space-y-6">
           {/* Editable Voucher Meta Form */}

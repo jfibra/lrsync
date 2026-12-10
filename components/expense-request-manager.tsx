@@ -49,6 +49,7 @@ import {
   parseExpensePotAttachments,
 } from "@/components/expense-pot-attachments-modal"
 import type { ExpenseInvoiceRecord } from "@/components/expense-invoice-document"
+import { ExpenseApprovalAttachmentDialog } from "@/components/expense-manual-approval"
 
 interface ExpenseRequestManagerProps {
   role: "super_admin" | "secretary"
@@ -94,6 +95,7 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
 
   const [sendingEmailId, setSendingEmailId] = useState<string | null>(null)
   const [deletingInvoiceId, setDeletingInvoiceId] = useState<string | null>(null)
+  const [approvalAttachInvoice, setApprovalAttachInvoice] = useState<ExpenseInvoiceRecord | null>(null)
   const [potModalInvoice, setPotModalInvoice] = useState<ExpenseInvoiceRecord | null>(null)
 
   const isAnthonyLeuterio =
@@ -280,6 +282,20 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
     setVouchersPage(1)
   }
 
+  // Itemized request id → the vouchers (not deleted) it is listed on, to flag pending items that
+  // already have a voucher
+  const vouchersByRequest = useMemo(() => {
+    const map: Record<string, ExpenseInvoiceRecord[]> = {}
+    for (const inv of invoices) {
+      for (const id of Array.isArray(inv.expense_request_ids) ? inv.expense_request_ids : []) {
+        if (!id) continue
+        if (!map[id]) map[id] = []
+        map[id].push(inv)
+      }
+    }
+    return map
+  }, [invoices])
+
   // Selectable pending requests
   const selectablePendingIds = useMemo(
     () => filteredRequests.filter((r) => r.status === "pending").map((r) => r.id),
@@ -354,9 +370,9 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
     inv.status !== "converted" && !inv.converted_purchase_id && (role === "super_admin" || inv.status !== "approved")
 
   /**
-   * Deletes an expense voucher (soft delete, like itemized requests) and frees its itemized
-   * requests: if another active voucher has the same items (a duplicate), they move to that
-   * voucher; otherwise they go back to Pending so they can be put on a new voucher.
+   * Deletes an expense voucher and its itemized requests (soft delete, like the Delete on an
+   * itemized request). Items that are also on another voucher that is not deleted (a duplicate of
+   * this one) are kept and stay on that voucher.
    */
   const handleDeleteInvoice = async (inv: ExpenseInvoiceRecord) => {
     if (!inv.id || !canDeleteInvoice(inv)) return
@@ -398,13 +414,13 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
 
       // What happens to each item (only items that point at this voucher, or at no voucher)
       const moveTo = new Map<string, (typeof others)[number]>()
-      const toPending: string[] = []
+      const toDelete: string[] = []
       for (const r of requestRows) {
         if (r.status === "converted") continue
         if (r.expense_invoice_id && r.expense_invoice_id !== inv.id) continue
         const other = others.find((o) => (o.expense_request_ids || []).includes(r.id))
         if (other) moveTo.set(r.id, other)
-        else toPending.push(r.id)
+        else toDelete.push(r.id)
       }
       const movedVouchers = Array.from(new Set(Array.from(moveTo.values()).map((o) => `#${o.invoice_number}`)))
 
@@ -414,9 +430,7 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
         inv.status === "approved"
           ? "This voucher was already APPROVED and signed. Its approval is deleted with it.\n"
           : "",
-        toPending.length > 0
-          ? `${toPending.length} itemized request(s) go back to Pending so they can be put on a new voucher.`
-          : "",
+        toDelete.length > 0 ? `Its ${toDelete.length} itemized request(s) are deleted too.` : "",
         moveTo.size > 0
           ? `${moveTo.size} itemized request(s) stay on ${movedVouchers.join(", ")}, which has the same items.`
           : "",
@@ -430,19 +444,13 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
         .eq("id", inv.id)
       if (deleteError) throw deleteError
 
-      if (toPending.length > 0) {
+      if (toDelete.length > 0) {
         const { error } = await supabase
           .from("expense_requests")
-          .update({
-            status: "pending",
-            expense_invoice_id: null,
-            expense_invoice_number: null,
-            approved_at: null,
-            approved_by: null,
-            updated_at: now,
-          })
-          .in("id", toPending)
+          .update({ is_deleted: true, deleted_at: now, updated_at: now })
+          .in("id", toDelete)
         if (error) throw error
+        setSelectedRequestIds((prev) => prev.filter((id) => !toDelete.includes(id)))
       }
       // Items that are also on another voucher now point at it, with that voucher's status
       const byOther = new Map<string, string[]>()
@@ -466,7 +474,7 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
         await logNotification(supabase, {
           action: "expense_invoice_deleted",
           description: `Deleted expense voucher #${inv.invoice_number} (${formatCurrency(inv.total || 0)}, ${inv.status || "pending_approval"})${
-            toPending.length ? `; ${toPending.length} item(s) back to Pending` : ""
+            toDelete.length ? `; ${toDelete.length} itemized request(s) deleted` : ""
           }${moveTo.size ? `; ${moveTo.size} item(s) stay on ${movedVouchers.join(", ")}` : ""}`,
           ip_address: null,
           location: null,
@@ -475,7 +483,7 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
             invoice_number: inv.invoice_number,
             total: inv.total,
             status: inv.status,
-            requests_back_to_pending: toPending,
+            requests_deleted: toDelete,
             requests_moved: Object.fromEntries(Array.from(moveTo.entries()).map(([k, o]) => [k, o.invoice_number])),
           }),
           user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
@@ -1048,6 +1056,15 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
                                   OR/Inv #: {req.invoice_number}
                                 </div>
                               )}
+                              {req.status === "pending" && (vouchersByRequest[req.id]?.length || 0) > 0 && (
+                                <div
+                                  className="mt-1 inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800"
+                                  title="This item is already listed on an expense voucher. Creating another voucher for it makes a duplicate."
+                                >
+                                  Already on voucher{" "}
+                                  {vouchersByRequest[req.id].map((v) => `#${v.invoice_number}`).join(", ")}
+                                </div>
+                              )}
                             </TableCell>
                             <TableCell className="text-right font-extrabold text-[#001f3f]">
                               {formatCurrency(amountVal)}
@@ -1361,6 +1378,19 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
                                   )
                                 })()}
 
+                                {role === "super_admin" && !isApproved && !isConverted && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => setApprovalAttachInvoice(inv)}
+                                    className="h-8 text-xs border-amber-400 text-amber-800 bg-amber-50 hover:bg-amber-100 font-semibold"
+                                    title="Upload the signed copy / approval proof to approve this voucher"
+                                  >
+                                    <ShieldCheck className="w-3.5 h-3.5 mr-1" />
+                                    Approval Attachment
+                                  </Button>
+                                )}
+
                                 {!isConverted && (
                                   <Button
                                     size="sm"
@@ -1474,6 +1504,16 @@ export function ExpenseRequestManager({ role }: ExpenseRequestManagerProps) {
         purchase={selectedItemForView as any}
         tableName="expense_requests"
         onAttachmentDeleted={fetchData}
+      />
+
+      {/* Approve an expense voucher with an uploaded approval attachment (Super Admin) */}
+      <ExpenseApprovalAttachmentDialog
+        invoice={approvalAttachInvoice}
+        onClose={() => setApprovalAttachInvoice(null)}
+        onApproved={() => {
+          setApprovalAttachInvoice(null)
+          fetchData()
+        }}
       />
 
       {/* Expense Voucher POT & Supporting Files Attachment Modal */}
