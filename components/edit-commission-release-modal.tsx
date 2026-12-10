@@ -297,7 +297,7 @@ export function EditCommissionReleaseModal({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && !saving && onClose()}>
-      <DialogContent className="max-w-3xl bg-white text-[#0f172a] max-h-[92vh] overflow-y-auto">
+      <DialogContent className="max-w-4xl grid-cols-1 bg-white text-[#0f172a] max-h-[92vh] overflow-y-auto overflow-x-hidden">
         <DialogHeader>
           <DialogTitle className="text-[#001f3f] flex items-center gap-2">
             <Pencil className="h-5 w-5" />
@@ -309,7 +309,7 @@ export function EditCommissionReleaseModal({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <div className="space-y-1.5">
             <Label className="text-xs font-semibold text-[#001f3f]">Release Title *</Label>
             <Input

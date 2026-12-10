@@ -121,6 +121,17 @@ function cleanSearch(value: string): string {
   return value.replace(/^#+/, "").replace(/[,()%*\\]/g, " ").trim()
 }
 
+/** True when a voucher matches the "find in this release" text (voucher #, agent, client, developer, project, unit). */
+function matchesFind(v: ReleaseVoucher, find: string): boolean {
+  if (!find) return true
+  return [v.voucher_number, v.agent_name, v.client_name, v.developer_name, v.project_name, v.unit_number].some((f) =>
+    String(f || "").toLowerCase().includes(find)
+  )
+}
+
+/** Show the "find in this release" box once the list is longer than this. */
+const FIND_BOX_MIN_ROWS = 5
+
 function voucherLabel(v: ReleaseVoucher): string {
   return [v.agent_name, v.client_name, [v.project_name, v.unit_number].filter(Boolean).join(" ")]
     .filter((x) => x && String(x).trim())
@@ -153,6 +164,7 @@ export function ReleaseVouchersEditor({
   const [added, setAdded] = useState<ReleaseVoucher[]>([])
 
   const [search, setSearch] = useState("")
+  const [find, setFind] = useState("")
   const [onlyFree, setOnlyFree] = useState(true)
   const [results, setResults] = useState<ReleaseVoucher[]>([])
   const [searching, setSearching] = useState(true)
@@ -164,6 +176,7 @@ export function ReleaseVouchersEditor({
     setLoadError(null)
     setRemovedIds(new Set())
     setAdded([])
+    setFind("")
     ;(async () => {
       const ids = Array.from(new Set(voucherIds.filter(Boolean)))
       const byId = new Map<string, ReleaseVoucher>()
@@ -196,6 +209,20 @@ export function ReleaseVouchersEditor({
   const finalVouchers = useMemo(() => [...kept, ...added], [kept, added])
   const totals = useMemo(() => releaseVoucherTotals(finalVouchers), [finalVouchers])
   const changed = added.length > 0 || removed.length > 0
+
+  // "Find in this release" filter
+  const findTerm = cleanSearch(find).toLowerCase()
+  const missingNumber = (id: string) => {
+    const idx = voucherIds.indexOf(id)
+    return voucherIds.length === voucherNumbers.length && idx >= 0 ? voucherNumbers[idx] : null
+  }
+  const shownCurrent = current.filter((v) => matchesFind(v, findTerm))
+  const shownAdded = added.filter((v) => matchesFind(v, findTerm))
+  const shownMissing = missingIds.filter(
+    (id) => !findTerm || String(missingNumber(id) || "").toLowerCase().includes(findTerm)
+  )
+  const totalRows = current.length + added.length + missingIds.length
+  const shownRows = shownCurrent.length + shownAdded.length + shownMissing.length
 
   useEffect(() => {
     onChange({ vouchers: finalVouchers, added, removed, missingIds, changed, loading: loading || Boolean(loadError) })
@@ -260,7 +287,7 @@ export function ReleaseVouchersEditor({
     })
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+    <div className="min-w-0 rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <span className="text-xs font-semibold text-[#001f3f]">
           Vouchers in this release {loading ? "" : `(${finalVouchers.length})`}
@@ -282,24 +309,98 @@ export function ReleaseVouchersEditor({
       ) : loadError ? (
         <p className="text-xs text-red-600">{loadError}. Voucher changes are not available right now.</p>
       ) : (
-        <div className="max-h-64 overflow-y-auto rounded-md border border-slate-200 bg-white divide-y">
-          {current.map((v) => {
-            const isRemoved = removedIds.has(v.id)
-            return (
-              <div key={v.id} className={`flex items-center gap-3 px-3 py-2 text-xs ${isRemoved ? "bg-red-50/60" : ""}`}>
+        <div className="space-y-2">
+          {totalRows > FIND_BOX_MIN_ROWS && (
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <Input
+                  value={find}
+                  onChange={(e) => setFind(e.target.value)}
+                  placeholder="Find in this release: voucher #, agent, client, developer or project…"
+                  className="h-8 pl-8 pr-8 text-xs bg-white text-[#001f3f] border-slate-300"
+                />
+                {find && (
+                  <button
+                    type="button"
+                    onClick={() => setFind("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    aria-label="Clear"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              {findTerm && (
+                <span className="shrink-0 text-[11px] text-slate-500">
+                  {shownRows} of {totalRows}
+                </span>
+              )}
+            </div>
+          )}
+          <div className="max-h-64 overflow-y-auto rounded-md border border-slate-200 bg-white divide-y">
+            {shownCurrent.map((v) => {
+              const isRemoved = removedIds.has(v.id)
+              return (
+                <div key={v.id} className={`flex items-center gap-3 px-3 py-2 text-xs ${isRemoved ? "bg-red-50/60" : ""}`}>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={`font-semibold ${isRemoved ? "text-red-700 line-through" : "text-sky-800"}`}>
+                        #{v.voucher_number || "—"}
+                      </span>
+                      {isRemoved && <span className="rounded bg-red-100 px-1.5 text-[10px] font-semibold text-red-700">Removing</span>}
+                      {v.is_deleted && (
+                        <span className="rounded bg-slate-200 px-1.5 text-[10px] font-semibold text-slate-700">Deleted voucher</span>
+                      )}
+                    </div>
+                    <div className={`truncate text-slate-500 ${isRemoved ? "line-through" : ""}`} title={voucherLabel(v)}>
+                      {voucherLabel(v) || "—"}
+                    </div>
+                  </div>
+                  <div className={`shrink-0 text-right ${isRemoved ? "text-slate-400 line-through" : "text-slate-700"}`}>
+                    <div className="font-semibold">{formatCurrency(v.amount_released)}</div>
+                    <div className="text-[10px] text-slate-500">Net {formatCurrency(v.total_amount)}</div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() => toggleRemoved(v.id)}
+                    className={`h-7 shrink-0 px-2 text-[11px] bg-white ${isRemoved ? "border-slate-300" : "border-red-200 text-red-700 hover:bg-red-50"}`}
+                  >
+                    {isRemoved ? (
+                      <>
+                        <Undo2 className="h-3.5 w-3.5 mr-1" />
+                        Undo
+                      </>
+                    ) : (
+                      <>
+                        <X className="h-3.5 w-3.5 mr-1" />
+                        Remove
+                      </>
+                    )}
+                  </Button>
+                </div>
+              )
+            })}
+            {shownAdded.map((v) => (
+              <div key={v.id} className="flex items-center gap-3 bg-emerald-50/60 px-3 py-2 text-xs">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className={`font-semibold ${isRemoved ? "text-red-700 line-through" : "text-sky-800"}`}>
-                      #{v.voucher_number || "—"}
-                    </span>
-                    {isRemoved && <span className="rounded bg-red-100 px-1.5 text-[10px] font-semibold text-red-700">Removing</span>}
-                    {v.is_deleted && (
-                      <span className="rounded bg-slate-200 px-1.5 text-[10px] font-semibold text-slate-700">Deleted voucher</span>
+                    <span className="font-semibold text-sky-800">#{v.voucher_number || "—"}</span>
+                    <span className="rounded bg-emerald-100 px-1.5 text-[10px] font-semibold text-emerald-700">Adding</span>
+                    {otherReleases(v.id).length > 0 && (
+                      <span className="rounded bg-amber-100 px-1.5 text-[10px] font-semibold text-amber-800">
+                        Also in {otherReleases(v.id).map((r) => r.title).join(", ")}
+                      </span>
                     )}
                   </div>
-                  <div className={`truncate text-slate-500 ${isRemoved ? "line-through" : ""}`}>{voucherLabel(v) || "—"}</div>
+                  <div className="truncate text-slate-500" title={voucherLabel(v)}>
+                  {voucherLabel(v) || "—"}
                 </div>
-                <div className={`shrink-0 text-right ${isRemoved ? "text-slate-400 line-through" : "text-slate-700"}`}>
+                </div>
+                <div className="shrink-0 text-right text-slate-700">
                   <div className="font-semibold">{formatCurrency(v.amount_released)}</div>
                   <div className="text-[10px] text-slate-500">Net {formatCurrency(v.total_amount)}</div>
                 </div>
@@ -308,67 +409,30 @@ export function ReleaseVouchersEditor({
                   size="sm"
                   variant="outline"
                   disabled={disabled}
-                  onClick={() => toggleRemoved(v.id)}
-                  className={`h-7 shrink-0 px-2 text-[11px] bg-white ${isRemoved ? "border-slate-300" : "border-red-200 text-red-700 hover:bg-red-50"}`}
+                  onClick={() => setAdded((prev) => prev.filter((x) => x.id !== v.id))}
+                  className="h-7 shrink-0 px-2 text-[11px] bg-white border-slate-300"
                 >
-                  {isRemoved ? (
-                    <>
-                      <Undo2 className="h-3.5 w-3.5 mr-1" />
-                      Undo
-                    </>
-                  ) : (
-                    <>
-                      <X className="h-3.5 w-3.5 mr-1" />
-                      Remove
-                    </>
-                  )}
+                  <X className="h-3.5 w-3.5 mr-1" />
+                  Cancel
                 </Button>
               </div>
-            )
-          })}
-          {added.map((v) => (
-            <div key={v.id} className="flex items-center gap-3 bg-emerald-50/60 px-3 py-2 text-xs">
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-semibold text-sky-800">#{v.voucher_number || "—"}</span>
-                  <span className="rounded bg-emerald-100 px-1.5 text-[10px] font-semibold text-emerald-700">Adding</span>
-                  {otherReleases(v.id).length > 0 && (
-                    <span className="rounded bg-amber-100 px-1.5 text-[10px] font-semibold text-amber-800">
-                      Also in {otherReleases(v.id).map((r) => r.title).join(", ")}
-                    </span>
-                  )}
+            ))}
+            {missingIds.map((id) => {
+              const number = missingNumber(id)
+              if (findTerm && !String(number || "").toLowerCase().includes(findTerm)) return null
+              return (
+                <div key={id} className="px-3 py-2 text-xs text-amber-800 bg-amber-50/60">
+                  #{number || "?"}: this voucher no longer exists. It is dropped if you add or remove vouchers.
                 </div>
-                <div className="truncate text-slate-500">{voucherLabel(v) || "—"}</div>
-              </div>
-              <div className="shrink-0 text-right text-slate-700">
-                <div className="font-semibold">{formatCurrency(v.amount_released)}</div>
-                <div className="text-[10px] text-slate-500">Net {formatCurrency(v.total_amount)}</div>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={disabled}
-                onClick={() => setAdded((prev) => prev.filter((x) => x.id !== v.id))}
-                className="h-7 shrink-0 px-2 text-[11px] bg-white border-slate-300"
-              >
-                <X className="h-3.5 w-3.5 mr-1" />
-                Cancel
-              </Button>
-            </div>
-          ))}
-          {missingIds.map((id) => {
-            const idx = voucherIds.indexOf(id)
-            const number = voucherIds.length === voucherNumbers.length && idx >= 0 ? voucherNumbers[idx] : null
-            return (
-              <div key={id} className="px-3 py-2 text-xs text-amber-800 bg-amber-50/60">
-                #{number || "?"}: this voucher no longer exists. It is dropped if you add or remove vouchers.
-              </div>
-            )
-          })}
-          {current.length === 0 && added.length === 0 && missingIds.length === 0 && (
-            <p className="px-3 py-4 text-center text-xs text-slate-500">No vouchers.</p>
-          )}
+              )
+            })}
+            {totalRows === 0 && <p className="px-3 py-4 text-center text-xs text-slate-500">No vouchers.</p>}
+            {totalRows > 0 && shownRows === 0 && (
+              <p className="px-3 py-4 text-center text-xs text-slate-500">
+                No voucher in this release matches &ldquo;{find.trim()}&rdquo;.
+              </p>
+            )}
+          </div>
         </div>
       )}
 
@@ -423,7 +487,9 @@ export function ReleaseVouchersEditor({
                           </span>
                         )}
                       </div>
-                      <div className="truncate text-slate-500">{voucherLabel(v) || "—"}</div>
+                      <div className="truncate text-slate-500" title={voucherLabel(v)}>
+                  {voucherLabel(v) || "—"}
+                </div>
                     </div>
                     <div className="shrink-0 text-right font-semibold text-slate-700">{formatCurrency(v.amount_released)}</div>
                     <Button
