@@ -113,6 +113,8 @@ export async function POST(request: NextRequest) {
     if (method === "initialize") {
       const requestedVersion =
         typeof params?.protocolVersion === "string" ? params.protocolVersion : MCP_PROTOCOL_VERSION
+      const usageNote =
+        " List tools return at most 100 rows (see total_matching); for any total or 'how much' question use get_totals, which adds up every matching record. Dates are YYYY-MM-DD and inclusive."
       return jsonRpcResult(id, {
         protocolVersion: requestedVersion,
         capabilities: {
@@ -124,9 +126,10 @@ export async function POST(request: NextRequest) {
           accessLevel: auth.accessLevel,
         },
         instructions:
-          auth.accessLevel === "admin_full"
+          (auth.accessLevel === "admin_full"
             ? "Connected to LRSync Accounting with ADMIN FULL ACCESS. All mutations are recorded in the system audit trail."
-            : "Connected to LRSync Accounting with READ-ONLY ACCESS. You can query all accounting modules safely without modifying data.",
+            : "Connected to LRSync Accounting with READ-ONLY ACCESS. You can query all accounting modules safely without modifying data.") +
+          usageNote,
       })
     }
 
