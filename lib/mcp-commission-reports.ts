@@ -33,6 +33,8 @@ import {
   plural,
   releaseOf,
   stageOf,
+  voucherBeforeTaxCents,
+  VOUCHER_AMOUNTS_NOTE,
   type CommissionToolDefinition,
   type LineEntry,
   type Role,
@@ -232,7 +234,7 @@ export async function loadReportLines(supabase: SupabaseAdmin, f: LineFilters) {
 }
 
 const VOUCHER_COLUMNS =
-  "id, voucher_number, recipient_role, agent_name, developer_name, client_name, project_name, unit_number, slip_type, commission_status, amount_released, total_amount, withholding_tax, vat_amount, created_at, assigned_area, team_name"
+  "id, voucher_number, recipient_role, agent_name, developer_name, client_name, project_name, unit_number, slip_type, commission_status, amount_released, total_amount, withholding_tax, vat_amount, created_at, assigned_area, team_name, team_leader_name, is_converted_from_report"
 
 export async function loadVouchers(supabase: SupabaseAdmin, apply: (q: any) => any = (q) => q) {
   return fetchAllRows((withCount) =>
@@ -431,11 +433,33 @@ interface VoucherGroup {
   label: string
   vouchers: number
   people: Set<string>
-  releasedCents: number
+  roles: Set<string>
+  teamLeaders: Map<string, string>
+  beforeTaxCents: number
   netCents: number
   paidOutCents: number
   ewtCents: number
   vatCents: number
+}
+
+/** Recipient names written "A / B": groups whose name starts with the same person, e.g. "Michelle Guinto / Ava Nieva" and "Michelle Guinto /" */
+function namesBeforeSlash(list: VoucherGroup[]) {
+  const byKey = new Map<string, { name: string; names: string[]; vouchers: number; netCents: number; slashed: boolean }>()
+  for (const g of list) {
+    const before = g.label.includes("/") ? g.label.split("/")[0].trim() : g.label
+    const key = personKey(before)
+    if (!key) continue
+    const e = byKey.get(key) || { name: before, names: [], vouchers: 0, netCents: 0, slashed: false }
+    e.names.push(g.label)
+    e.vouchers += g.vouchers
+    e.netCents += g.netCents
+    if (g.label.includes("/")) e.slashed = true
+    byKey.set(key, e)
+  }
+  return [...byKey.values()]
+    .filter((e) => e.slashed && e.names.length > 1)
+    .sort((a, b) => b.netCents - a.netCents)
+    .map(({ slashed, ...e }) => ({ ...e, written_ways: e.names.length, names: e.names.slice(0, 10) }))
 }
 
 async function voucherTotals(supabase: SupabaseAdmin, args: Record<string, any>, groupBy: string): Promise<ToolResult> {
@@ -458,11 +482,26 @@ async function voucherTotals(supabase: SupabaseAdmin, args: Record<string, any>,
   const vouchers = rows.filter((v) => !personWords.length || nameMatches(v.agent_name, personWords))
 
   const groups = new Map<string, VoucherGroup>()
-  const total: VoucherGroup = { label: "all", vouchers: 0, people: new Set(), releasedCents: 0, netCents: 0, paidOutCents: 0, ewtCents: 0, vatCents: 0 }
+  const newGroup = (label: string): VoucherGroup => ({
+    label,
+    vouchers: 0,
+    people: new Set(),
+    roles: new Set(),
+    teamLeaders: new Map(),
+    beforeTaxCents: 0,
+    netCents: 0,
+    paidOutCents: 0,
+    ewtCents: 0,
+    vatCents: 0,
+  })
+  const total = newGroup("all")
   const add = (g: VoucherGroup, v: any, paidOut: boolean) => {
     g.vouchers++
     g.people.add(personKey(v.agent_name))
-    g.releasedCents += toCents(v.amount_released)
+    g.roles.add(ROLE_LABEL[v.recipient_role || "agent"] || v.recipient_role)
+    const tl = clean(v.team_leader_name)
+    if (tl && v.recipient_role !== "team_leader") g.teamLeaders.set(personKey(tl), tl)
+    g.beforeTaxCents += voucherBeforeTaxCents(v)
     g.netCents += toCents(v.total_amount)
     g.ewtCents += toCents(v.withholding_tax)
     g.vatCents += toCents(v.vat_amount)
@@ -489,7 +528,7 @@ async function voucherTotals(supabase: SupabaseAdmin, args: Record<string, any>,
                     : groupBy === "area"
                       ? [normName(v.assigned_area) || "-", clean(v.assigned_area) || "(no area)"]
                       : [normName(v.slip_type) || "-", clean(v.slip_type) || "(no slip type)"]
-    if (!groups.has(key)) groups.set(key, { label, vouchers: 0, people: new Set(), releasedCents: 0, netCents: 0, paidOutCents: 0, ewtCents: 0, vatCents: 0 })
+    if (!groups.has(key)) groups.set(key, newGroup(label))
     add(groups.get(key)!, v, stage === "released")
     add(total, v, stage === "released")
   }
@@ -499,9 +538,11 @@ async function voucherTotals(supabase: SupabaseAdmin, args: Record<string, any>,
   const out = (g: VoucherGroup, rank?: number) => ({
     ...(rank ? { rank } : {}),
     name: g.label,
-    ...(groupBy === "person" ? {} : { people: g.people.size }),
+    ...(groupBy === "person" && rank
+      ? { as: [...g.roles], ...(g.teamLeaders.size ? { team_leaders: [...g.teamLeaders.values()].slice(0, 3) } : {}) }
+      : { people: g.people.size }),
     vouchers: g.vouchers,
-    amount_released: pesos(g.releasedCents),
+    commission_before_tax: pesos(g.beforeTaxCents),
     net_pay: pesos(g.netCents),
     paid_out_net_pay: pesos(g.paidOutCents),
     not_yet_paid_out_net_pay: pesos(g.netCents - g.paidOutCents),
@@ -514,6 +555,12 @@ async function voucherTotals(supabase: SupabaseAdmin, args: Record<string, any>,
   if (dupes.extra > 0) {
     attention.push(
       `${plural(dupes.extra, "voucher")} (${peso(dupes.extraCents)} net) ${dupes.extra === 1 ? "looks" : "look"} issued twice and are counted in these totals. Run check_commission_data with check duplicate_vouchers for the list.`
+    )
+  }
+  const slashNames = groupBy === "person" ? namesBeforeSlash(list) : []
+  for (const n of slashNames.slice(0, 5)) {
+    attention.push(
+      `"${n.name}" is the start of ${n.written_ways} recipient names (${n.names.slice(0, 4).map((x) => `"${x}"`).join(", ")}${n.names.length > 4 ? " and more" : ""}): ${plural(n.vouchers, "voucher")}, ${peso(n.netCents)} net in total. They are listed separately as typed; check each voucher's role and Team Leader before treating them as one person.`
     )
   }
   if (groupBy === "person") attention.push("People are grouped by name as typed; some vouchers carry two names (e.g. 'A / B').")
@@ -530,7 +577,10 @@ async function voucherTotals(supabase: SupabaseAdmin, args: Record<string, any>,
     showing: Math.min(limit, list.length),
     ranked_by: groupBy === "month" ? "month" : "net pay",
     groups: list.slice(0, limit).map((g, i) => out(g, groupBy === "month" ? undefined : i + 1)),
-    note: "Paid out = in an approved release with proof of transfer or emailed to the team (same rule as the agent Commission Assistant). amount_released is the gross amount on the voucher; net_pay is after taxes.",
+    ...(slashNames.length
+      ? { same_name_before_slash: slashNames.map(({ netCents, ...n }) => ({ ...n, net_pay: pesos(netCents) })) }
+      : {}),
+    note: `Paid out = in an approved release with proof of transfer or emailed to the team (same rule as the agent Commission Assistant). ${VOUCHER_AMOUNTS_NOTE}`,
   })
 }
 

@@ -341,10 +341,11 @@ function voucherOut(v: any, index: ReleaseIndex) {
     project: [v.project_name, v.unit_number].filter(Boolean).join(" ") || null,
     slip_type: v.slip_type,
     release_tranche: v.commission_status || null,
-    amount_released: num(v.amount_released),
+    commission_before_tax: pesos(voucherBeforeTaxCents(v)),
     net_pay: num(v.total_amount),
     withholding_tax: num(v.withholding_tax),
     vat: num(v.vat_amount),
+    released_from_developer: num(v.amount_released),
     area: v.assigned_area || null,
     made_from_report: v.is_converted_from_report ? String(v.source_commission_report_number ?? "yes") : null,
     stage: STAGE_LABEL[stage],
@@ -532,19 +533,19 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
 
   // Vouchers, with their release stage
   vouchers.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
-  const byStage: Record<string, { vouchers: number; amount_released: number; net_pay: number }> = {}
+  const byStage: Record<string, { vouchers: number; commission_before_tax: number; net_pay: number }> = {}
   const voucherDevelopers = new Map<string, { developer: string; vouchers: number; net: number; released: number }>()
   let vNet = 0
-  let vReleased = 0
+  let vBeforeTax = 0
   for (const v of vouchers) {
     const stageKey = stageOf(releaseOf(v, index))
     const stage = STAGE_LABEL[stageKey]
-    byStage[stage] = byStage[stage] || { vouchers: 0, amount_released: 0, net_pay: 0 }
+    byStage[stage] = byStage[stage] || { vouchers: 0, commission_before_tax: 0, net_pay: 0 }
     byStage[stage].vouchers++
-    byStage[stage].amount_released += toCents(v.amount_released)
+    byStage[stage].commission_before_tax += voucherBeforeTaxCents(v)
     byStage[stage].net_pay += toCents(v.total_amount)
     vNet += toCents(v.total_amount)
-    vReleased += toCents(v.amount_released)
+    vBeforeTax += voucherBeforeTaxCents(v)
     const devName = clean(v.developer_name) || "(no developer)"
     const dev = voucherDevelopers.get(normName(devName)) || { developer: devName, vouchers: 0, net: 0, released: 0 }
     dev.vouchers++
@@ -556,7 +557,7 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
     p.vouchers++
   }
   for (const v of Object.values(byStage)) {
-    v.amount_released = pesos(v.amount_released)
+    v.commission_before_tax = pesos(v.commission_before_tax)
     v.net_pay = pesos(v.net_pay)
   }
 
@@ -630,8 +631,9 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
     },
     vouchers: {
       total: vouchers.length,
-      amount_released: pesos(vReleased),
+      commission_before_tax: pesos(vBeforeTax),
       net_pay: pesos(vNet),
+      amounts_note: VOUCHER_AMOUNTS_NOTE,
       by_stage: byStage,
       by_developer: [...voucherDevelopers.values()]
         .sort((a, b) => b.net - a.net)
@@ -712,6 +714,23 @@ function sourceOut(s: Source) {
 export function plural(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? "" : "s"}`
 }
+
+/**
+ * What the recipient earned before VAT and withholding: the "Total" line on the printed voucher
+ * ("Total for Release" on VAT w/ Invoice slips, where the withholding is only shown for BIR 2307).
+ * amount_released is not this: on vouchers made directly it is the developer's release for the whole sale,
+ * repeated on the agent's, Team Leader's and Unit Manager's vouchers; on vouchers made from a report it is
+ * the person's share before VAT and EWT.
+ */
+export function voucherBeforeTaxCents(v: any): number {
+  if (v.is_converted_from_report) return toCents(v.amount_released)
+  const net = toCents(v.total_amount)
+  if (String(v.slip_type || "").trim().toLowerCase() === "vat w/ invoice") return net
+  return net + toCents(v.vat_amount) + toCents(v.withholding_tax)
+}
+
+export const VOUCHER_AMOUNTS_NOTE =
+  "commission_before_tax is what the recipient earned before VAT and withholding (the 'Total' line on the printed voucher); net_pay is what they are paid. released_from_developer is the 'Released from Developer' amount typed on a voucher: the developer's release for the whole sale, repeated on the agent's, Team Leader's and Unit Manager's vouchers, so it is not the recipient's gross and is not added up here. LRSync's voucher form computes no withholding on 'VAT w/o Invoice' and 'VAT without Rate' slips (12% VAT instead) or on 'Rate w/o Invoice' slips; 'Non-VAT' slips withhold 5% and 'VAT w/ Invoice' slips show a 10% withholding for BIR 2307. A withholding of 0 on those first three slip types is the form's rule, not a missing entry."
 
 export function peso(cents: number): string {
   return `₱${(cents / 100).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
@@ -1109,6 +1128,7 @@ async function trackCommission(supabase: SupabaseAdmin, args: Record<string, any
     result.attention = "Nothing matched. Check the spelling, or search by report or voucher number."
   }
   result.note = linkNote(await earliestVoucherDate(supabase))
+  result.amounts_note = VOUCHER_AMOUNTS_NOTE
   return textResult(result)
 }
 

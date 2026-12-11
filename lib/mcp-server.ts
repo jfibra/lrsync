@@ -19,7 +19,13 @@ import {
   type SupabaseAdmin,
   type ToolResult,
 } from "@/lib/mcp-helpers"
-import { COMMISSION_TOOLS, COMMISSION_TOOL_NAMES, executeCommissionTool } from "@/lib/mcp-commissions"
+import {
+  COMMISSION_TOOLS,
+  COMMISSION_TOOL_NAMES,
+  VOUCHER_AMOUNTS_NOTE,
+  executeCommissionTool,
+  voucherBeforeTaxCents,
+} from "@/lib/mcp-commissions"
 import {
   COMMISSION_REPORT_TOOLS,
   COMMISSION_REPORT_TOOL_NAMES,
@@ -296,10 +302,16 @@ const DATA_MODULES: Record<string, DataModule> = {
     dateColumn: "created_at",
     dateKind: "timestamp",
     amounts: [
-      amountColumn("amount_released"),
+      {
+        name: "commission_before_tax",
+        columns: ["total_amount", "vat_amount", "withholding_tax", "slip_type", "is_converted_from_report", "amount_released"],
+        value: (row) => voucherBeforeTaxCents(row) / 100,
+      },
       amountColumn("total_amount"),
       amountColumn("withholding_tax"),
       amountColumn("vat_amount"),
+      // Matches the "Direct Released" tile on the Commission Vouchers page; see VOUCHER_AMOUNTS_NOTE
+      { name: "released_from_developer", columns: ["amount_released"], value: (row) => row.amount_released },
     ],
     areaColumn: "assigned_area",
     softDelete: true,
@@ -311,8 +323,7 @@ const DATA_MODULES: Record<string, DataModule> = {
     },
     rankAmount: "total_amount",
     totalsFilter: (q) => q.eq("is_converted_from_report", false),
-    totalsNote:
-      "Vouchers converted from Commission Reports are left out, as in the Commission Vouchers page stats, so nothing is counted twice.",
+    totalsNote: `Vouchers converted from Commission Reports are left out, as in the Commission Vouchers page stats, so nothing is counted twice. total_amount is net pay. ${VOUCHER_AMOUNTS_NOTE} The sum of released_from_developer matches the page's "Direct Released" tile.`,
   },
   commission_releases: {
     table: "commission_releases",
@@ -1165,7 +1176,7 @@ export async function executeMcpTool(
         let q: any = supabase
           .from(mod.table)
           .select(
-            "id, voucher_number, slip_type, developer_name, agent_name, client_name, project_name, unit_number, amount_released, total_amount, assigned_area, created_at",
+            "id, voucher_number, slip_type, developer_name, agent_name, recipient_role, client_name, project_name, unit_number, released_from_developer:amount_released, total_amount, vat_amount, withholding_tax, assigned_area, created_at",
             { count: "exact" }
           )
           .order("created_at", { ascending: false })
