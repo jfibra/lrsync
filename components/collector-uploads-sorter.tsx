@@ -9,22 +9,34 @@ import {
   COLLECTOR_UPLOAD_FILES_TABLE,
   COLLECTOR_UPLOAD_FILE_COLUMNS,
   COLLECTOR_UPLOADS_SQL_SCRIPT,
+  autoSortFiles,
+  buildGroupDraft,
+  checkGroupDraft,
+  explainGroup,
   fileKeyFacts,
   formatPeso,
   getCategoryInfo,
+  isSortable,
   isStuckReading,
-  suggestGroups,
+  parseMoney,
+  type AutoGroupKind,
   type CollectorUploadFile,
-  type GroupSuggestion,
+  type GroupCheck,
+  type GroupDraft,
+  type MatchConfidence,
 } from "@/lib/collector-uploads"
-import { readCollectorUpload } from "@/lib/collector-uploads-client"
+import { groupFilesIntoRecord, readCollectorUpload } from "@/lib/collector-uploads-client"
 import { MAX_AI_ATTEMPTS } from "@/lib/reader-review"
 import {
+  AttachmentPickerDialog,
   CategoryBadge,
   CollectorFileDetailDialog,
   FileThumb,
   GroupFilesDialog,
   ReadStatusChip,
+  actorFromAuth,
+  fileMatchesSearch,
+  logUserFrom,
   manilaTime,
   type StaffRole,
 } from "@/components/collector-upload-dialogs"
@@ -34,8 +46,11 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
+  AlertTriangle,
+  ArrowRight,
   Calendar,
   ChevronLeft,
   ChevronRight,
@@ -43,9 +58,12 @@ import {
   Layers,
   Link2,
   Loader2,
+  Paperclip,
   RefreshCw,
   Search,
   Sparkles,
+  Unlink,
+  Wand2,
   X,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -132,7 +150,7 @@ export function useCollectorUploadsPendingCount(role: StaffRole, assignedArea: s
 // Sorter
 // ---------------------------------------------------------------------------
 
-type ListMode = "pending" | "day"
+type ListMode = "auto" | "pending" | "day"
 type ShowFilter = "pending" | "grouped" | "all"
 type CategoryFilter = "all" | "unsorted" | "problems" | string
 
@@ -159,7 +177,63 @@ interface DayGroup {
 
 const FETCH_CHUNK = 1000
 const MAX_FILES = 5000
-const SUGGESTIONS_SHOWN = 6
+
+/** One Auto Sort group as the page keeps it (the user may change it before moving it). */
+interface AutoGroupState {
+  key: string
+  fileIds: string[]
+  kind: AutoGroupKind
+  confidence: MatchConfidence
+  reasons: string[]
+  /** files were added / removed by hand */
+  changed: boolean
+}
+
+interface AutoSortState {
+  groups: AutoGroupState[]
+  /** pending files when the sort ran (to tell about files that arrived later) */
+  sortedIds: Set<string>
+  /** the user changed the groups: keep them instead of re-sorting on every refresh */
+  edited: boolean
+}
+
+/** A group as shown: its files and what they add up to. */
+interface AutoGroupView extends AutoGroupState {
+  index: number
+  files: CollectorUploadFile[]
+  developerName: string | null
+  draft: GroupDraft
+  warnings: GroupCheck[]
+  /** can be moved without opening the review dialog */
+  ready: boolean
+}
+
+function freshAutoSort(pending: CollectorUploadFile[]): AutoSortState {
+  const result = autoSortFiles(pending)
+  return {
+    groups: result.groups.map((g) => ({
+      key: g.key,
+      fileIds: g.fileIds,
+      kind: g.kind,
+      confidence: g.confidence,
+      reasons: g.reasons,
+      changed: false,
+    })),
+    sortedIds: new Set(pending.map((f) => f.id)),
+    edited: false,
+  }
+}
+
+function kindOf(files: CollectorUploadFile[]): AutoGroupKind {
+  const cats = new Set(files.map((f) => f.doc_category))
+  const invoice = cats.has("invoice")
+  const paid = cats.has("cheque") || cats.has("check_voucher") || cats.has("deposit_slip")
+  return invoice && paid ? "matched" : invoice ? "no_payment" : "no_invoice"
+}
+
+function developerOf(f: CollectorUploadFile): string {
+  return f.developer_tin_id || `name:${(f.developer_name || "").trim().toLowerCase()}`
+}
 
 interface CollectorUploadsSorterProps {
   role: StaffRole
@@ -171,45 +245,11 @@ interface CollectorUploadsSorterProps {
   onRecordsChanged: () => void
 }
 
-function matchesSearch(file: CollectorUploadFile, q: string): boolean {
-  if (!q) return true
-  const hay = [
-    file.developer_name,
-    file.collector_name,
-    file.file_name,
-    file.reference_number,
-    file.invoice_number,
-    file.voucher_number,
-    file.check_number,
-    file.check_bank,
-    file.deposit_bank,
-    file.deposit_reference,
-    file.payor_name,
-    file.buyer_name,
-    file.project_name,
-    file.ai_summary,
-    ...(file.related_numbers || []).map((r) => r.value),
-    file.amount !== null ? String(file.amount) : null,
-    file.check_amount !== null ? String(file.check_amount) : null,
-    file.deposit_amount !== null ? String(file.deposit_amount) : null,
-    file.gross_amount !== null ? String(file.gross_amount) : null,
-    file.net_amount !== null ? String(file.net_amount) : null,
-  ]
-    .filter(Boolean)
-    .join(" ")
-    .toLowerCase()
-  return q
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean)
-    .every((term) => hay.includes(term.replace(/,/g, "")))
-}
-
 export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onRecordsChanged }: CollectorUploadsSorterProps) {
-  const { profile } = useAuth()
+  const { profile, user } = useAuth()
 
   const [schema, setSchema] = useState<"unknown" | "ready" | "missing">("unknown")
-  const [mode, setMode] = useState<ListMode>("pending")
+  const [mode, setMode] = useState<ListMode>("auto")
   const [day, setDay] = useState(manilaTodayIso())
   const [show, setShow] = useState<ShowFilter>("all")
   const [searchInput, setSearchInput] = useState("")
@@ -229,8 +269,14 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
   const [groupFiles, setGroupFiles] = useState<CollectorUploadFile[] | null>(null)
   const [readingIds, setReadingIds] = useState<Set<string>>(new Set())
   const [bulkReading, setBulkReading] = useState<{ done: number; total: number } | null>(null)
-  const [showAllSuggestions, setShowAllSuggestions] = useState(false)
-  const [dismissed, setDismissed] = useState<Set<string>>(new Set())
+
+  const [auto, setAuto] = useState<AutoSortState | null>(null)
+  /** files picked into a group that the current filters do not list */
+  const [extraFiles, setExtraFiles] = useState<Map<string, CollectorUploadFile>>(new Map())
+  const [pickerFor, setPickerFor] = useState<string | null>(null)
+  const [movingKey, setMovingKey] = useState<string | null>(null)
+  const [confirmMove, setConfirmMove] = useState(false)
+  const [bulkMove, setBulkMove] = useState<{ done: number; total: number } | null>(null)
 
   const scopedArea = role !== "super_admin" ? profile?.assigned_area || null : null
 
@@ -272,7 +318,7 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
         let q = supabase.from(COLLECTOR_UPLOAD_FILES_TABLE).select(COLLECTOR_UPLOAD_FILE_COLUMNS).eq("is_deleted", false)
         if (scopedArea) q = q.eq("assigned_area", scopedArea)
         else if (areaFilter !== "all") q = q.eq("assigned_area", areaFilter)
-        if (mode === "pending") q = q.is("group_id", null)
+        if (mode !== "day") q = q.is("group_id", null)
         else {
           q = q.eq("batch_date", day)
           if (show === "pending") q = q.is("group_id", null)
@@ -355,7 +401,7 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
 
   const visible = useMemo(() => {
     return files.filter((f) => {
-      if (!matchesSearch(f, search)) return false
+      if (!fileMatchesSearch(f, search)) return false
       if (categoryFilter === "all") return true
       if (categoryFilter === "unsorted") return !getCategoryInfo(f.doc_category)?.txColumn
       if (categoryFilter === "problems") return f.status === "unreadable" || f.status === "failed"
@@ -408,9 +454,12 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
       })
   }, [visible])
 
-  const suggestions = useMemo(() => suggestGroups(files).filter((s) => !dismissed.has(s.id)), [files, dismissed])
-  const fileById = useMemo(() => new Map(files.map((f) => [f.id, f])), [files])
-  const selectedFiles = useMemo(() => files.filter((f) => selected.has(f.id)), [files, selected])
+  const fileById = useMemo(() => {
+    const map = new Map(extraFiles)
+    for (const f of files) map.set(f.id, f)
+    return map
+  }, [files, extraFiles])
+  const selectedFiles = useMemo(() => files.filter((f) => selected.has(f.id) && !f.group_id), [files, selected])
   const detailFile = detailId ? fileById.get(detailId) || null : null
 
   const waiting = useMemo(() => {
@@ -422,6 +471,191 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
           (f.status === "failed" && (f.ai_attempts || 0) < MAX_AI_ATTEMPTS))
     )
   }, [files, readingIds])
+
+  // ---- Auto Sort ----------------------------------------------------------------
+
+  const pendingFiles = useMemo(() => files.filter((f) => !f.group_id && !f.is_deleted), [files])
+
+  // Sort again whenever the pending files change, unless the user changed the groups (then only drop
+  // files that are no longer pending)
+  useEffect(() => {
+    if (mode !== "auto" || schema !== "ready") return
+    setAuto((prev) => {
+      if (!prev || !prev.edited) return freshAutoSort(pendingFiles)
+      const alive = new Set([...pendingFiles.map((f) => f.id), ...extraFiles.keys()])
+      const groups = prev.groups
+        .map((g) => {
+          const ids = g.fileIds.filter((id) => alive.has(id))
+          return ids.length === g.fileIds.length ? g : { ...g, fileIds: ids, changed: true }
+        })
+        .filter((g) => g.fileIds.length > 0)
+      return { ...prev, groups }
+    })
+    // extraFiles is only read for the ids still to keep
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingFiles, mode, schema])
+
+  const autoViews = useMemo<AutoGroupView[]>(() => {
+    if (!auto) return []
+    return auto.groups
+      .map((g) => {
+        const groupFiles = g.fileIds.map((id) => fileById.get(id)).filter((f): f is CollectorUploadFile => Boolean(f && !f.group_id))
+        const draft = buildGroupDraft(groupFiles)
+        const warnings = checkGroupDraft(draft, groupFiles).filter((c) => c.level === "warn")
+        const kind = g.changed ? kindOf(groupFiles) : g.kind
+        const oneDeveloper = new Set(groupFiles.map(developerOf)).size === 1
+        return {
+          ...g,
+          kind,
+          reasons: g.changed ? explainGroup(groupFiles) : g.reasons,
+          index: 0,
+          files: groupFiles,
+          developerName: groupFiles[0]?.developer_name || null,
+          draft,
+          warnings,
+          ready:
+            kind === "matched" &&
+            (g.changed || g.confidence !== "low") &&
+            oneDeveloper &&
+            groupFiles.every(isSortable) &&
+            warnings.length === 0,
+        }
+      })
+      .filter((g) => g.files.length > 0)
+      .map((g, i) => ({ ...g, index: i + 1 }))
+  }, [auto, fileById])
+
+  const autoPlaced = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const g of autoViews) for (const f of g.files) map.set(f.id, g.index)
+    return map
+  }, [autoViews])
+
+  const leftovers = useMemo(() => {
+    const rest = pendingFiles.filter((f) => !autoPlaced.has(f.id))
+    return {
+      unmatched: rest.filter(isSortable),
+      attention: rest.filter((f) => !isSortable(f)),
+    }
+  }, [pendingFiles, autoPlaced])
+
+  const visibleAutoViews = useMemo(
+    () => (search ? autoViews.filter((g) => g.files.some((f) => fileMatchesSearch(f, search))) : autoViews),
+    [autoViews, search]
+  )
+  const readyGroups = useMemo(() => autoViews.filter((g) => g.ready), [autoViews])
+  const newSinceSort = auto?.edited ? pendingFiles.filter((f) => !auto.sortedIds.has(f.id)).length : 0
+  // For the banner in Pending for Grouping
+  const pendingAutoSummary = useMemo(() => {
+    if (mode !== "pending") return null
+    const result = autoSortFiles(files)
+    return { groups: result.groups.length, matched: result.groups.filter((g) => g.kind === "matched").length }
+  }, [mode, files])
+
+  const noteForFile = useCallback(
+    (fileId: string) => {
+      const n = autoPlaced.get(fileId)
+      return n ? `Now in group #${n}` : null
+    },
+    [autoPlaced]
+  )
+
+  const editGroups = (change: (groups: AutoGroupState[]) => AutoGroupState[]) => {
+    setAuto((prev) => (prev ? { ...prev, groups: change(prev.groups), edited: true } : prev))
+  }
+
+  const removeFromGroup = (key: string, fileId: string) => {
+    editGroups((groups) =>
+      groups
+        .map((g) => (g.key === key ? { ...g, fileIds: g.fileIds.filter((id) => id !== fileId), changed: true } : g))
+        .filter((g) => g.fileIds.length > 0)
+    )
+  }
+
+  const breakUpGroup = (key: string) => {
+    editGroups((groups) => groups.filter((g) => g.key !== key))
+  }
+
+  const addToGroup = (key: string, picked: CollectorUploadFile[]) => {
+    setPickerFor(null)
+    if (picked.length === 0) return
+    const ids = new Set(picked.map((f) => f.id))
+    setExtraFiles((prev) => {
+      const next = new Map(prev)
+      for (const f of picked) if (!files.some((x) => x.id === f.id)) next.set(f.id, f)
+      return next
+    })
+    editGroups((groups) =>
+      groups
+        .map((g) => {
+          if (g.key === key) return { ...g, fileIds: [...g.fileIds.filter((id) => !ids.has(id)), ...picked.map((f) => f.id)], changed: true }
+          const kept = g.fileIds.filter((id) => !ids.has(id))
+          return kept.length === g.fileIds.length ? g : { ...g, fileIds: kept, changed: true }
+        })
+        .filter((g) => g.fileIds.length > 0)
+    )
+    toast.success(`Added ${picked.length} file${picked.length === 1 ? "" : "s"} to the group`)
+  }
+
+  const resort = () => {
+    setExtraFiles(new Map())
+    setAuto(freshAutoSort(pendingFiles))
+  }
+
+  const moveOne = async (group: AutoGroupView) => {
+    const developer = group.files[0]
+    const result = await groupFilesIntoRecord({
+      files: group.files,
+      draft: group.draft,
+      actor: actorFromAuth(profile, user, role),
+      developer: { developer_tin_id: developer.developer_tin_id, developer_name: developer.developer_name },
+      mode: "new",
+      logAs: logUserFrom(profile, user),
+      auto: true,
+    })
+    if ("error" in result) return result
+    setAuto((prev) => (prev ? { ...prev, groups: prev.groups.filter((g) => g.key !== group.key) } : prev))
+    return result
+  }
+
+  const moveGroup = async (group: AutoGroupView) => {
+    setMovingKey(group.key)
+    try {
+      const result = await moveOne(group)
+      if ("error" in result) {
+        toast.error(result.error)
+        return
+      }
+      toast.success(`Moved group #${group.index} to Cheque Verification (${result.record.developer_name || "developer"})`, {
+        action: { label: "Open record", onClick: () => onOpenRecord(result.record) },
+        duration: 8000,
+      })
+      fetchFiles()
+      onRecordsChanged()
+    } finally {
+      setMovingKey(null)
+    }
+  }
+
+  const moveReadyGroups = async () => {
+    const queue = [...readyGroups]
+    if (queue.length === 0) return
+    setBulkMove({ done: 0, total: queue.length })
+    let moved = 0
+    const failed: string[] = []
+    for (const group of queue) {
+      const result = await moveOne(group)
+      if ("error" in result) failed.push(`#${group.index}: ${result.error}`)
+      else moved++
+      setBulkMove({ done: moved + failed.length, total: queue.length })
+    }
+    setBulkMove(null)
+    setConfirmMove(false)
+    if (moved > 0) toast.success(`Moved ${moved} group${moved === 1 ? "" : "s"} to Cheque Verification`)
+    if (failed.length > 0) toast.error(`${failed.length} group${failed.length === 1 ? "" : "s"} not moved. ${failed.join(" · ")}`)
+    fetchFiles()
+    onRecordsChanged()
+  }
 
   // ---- actions ----------------------------------------------------------------
 
@@ -552,6 +786,16 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
                 <Button
                   type="button"
                   size="sm"
+                  variant={mode === "auto" ? "default" : "ghost"}
+                  className={mode === "auto" ? "bg-[#001f3f] text-white" : "text-slate-700"}
+                  onClick={() => setMode("auto")}
+                >
+                  <Wand2 className="h-4 w-4 mr-1.5" />
+                  Auto Sort
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
                   variant={mode === "pending" ? "default" : "ghost"}
                   className={mode === "pending" ? "bg-[#001f3f] text-white" : "text-slate-700"}
                   onClick={() => setMode("pending")}
@@ -676,6 +920,7 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
             )}
           </div>
 
+          {mode !== "auto" && (
           <div className="flex flex-wrap items-center gap-1.5">
             <FilterChip active={categoryFilter === "all"} onClick={() => setCategoryFilter("all")} label={`All (${files.length})`} />
             {COLLECTOR_DOC_CATEGORIES.filter((c) => c.key !== "other").map((c) => (
@@ -699,47 +944,54 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
               tone="amber"
             />
           </div>
+          )}
         </CardContent>
       </Card>
 
-      {/* Suggested groups */}
-      {suggestions.length > 0 && (
-        <Card className="border-indigo-200">
-          <CardContent className="p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <div className="flex items-center gap-1.5 font-semibold text-[#001f3f]">
-                  <Sparkles className="h-4 w-4 text-indigo-600" /> Looks connected ({suggestions.length})
-                </div>
-                <p className="text-xs text-slate-500">
-                  Pending files of the same developer that share a check / invoice / voucher number or the same amount. Review before grouping.
-                </p>
-              </div>
-            </div>
-            <div className="space-y-2">
-              {(showAllSuggestions ? suggestions : suggestions.slice(0, SUGGESTIONS_SHOWN)).map((s) => (
-                <SuggestionRow
-                  key={s.id}
-                  suggestion={s}
-                  fileById={fileById}
-                  onReview={() => openGroup(s.fileIds)}
-                  onSelect={() => setSelected(new Set(s.fileIds))}
-                  onDismiss={() => setDismissed((prev) => new Set(prev).add(s.id))}
-                  onOpenFile={(id) => setDetailId(id)}
-                />
-              ))}
-            </div>
-            {suggestions.length > SUGGESTIONS_SHOWN && (
-              <Button size="sm" variant="ghost" onClick={() => setShowAllSuggestions((v) => !v)}>
-                {showAllSuggestions ? "Show fewer" : `Show all ${suggestions.length}`}
-              </Button>
-            )}
-          </CardContent>
-        </Card>
+      {/* Pointer to Auto Sort */}
+      {mode === "pending" && pendingAutoSummary && pendingAutoSummary.groups > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/60 px-4 py-2.5">
+          <div className="flex items-center gap-2 text-sm text-indigo-900">
+            <Sparkles className="h-4 w-4 text-indigo-600" />
+            Auto Sort found {pendingAutoSummary.groups} group{pendingAutoSummary.groups === 1 ? "" : "s"} in these files
+            {pendingAutoSummary.matched > 0 ? ` (${pendingAutoSummary.matched} with an invoice and its check / deposit)` : ""}.
+          </div>
+          <Button size="sm" className="bg-indigo-600 hover:bg-indigo-700 text-white" onClick={() => setMode("auto")}>
+            <Wand2 className="h-3.5 w-3.5 mr-1.5" /> Open Auto Sort
+          </Button>
+        </div>
       )}
 
+      {mode === "auto" ? (
+        <AutoSortView
+          loading={loading && files.length === 0}
+          truncated={truncated}
+          pendingCount={pendingFiles.length}
+          groups={visibleAutoViews}
+          totalGroups={autoViews.length}
+          readyCount={readyGroups.length}
+          unmatched={leftovers.unmatched.filter((f) => fileMatchesSearch(f, search))}
+          attention={leftovers.attention.filter((f) => fileMatchesSearch(f, search))}
+          edited={Boolean(auto?.edited)}
+          newSinceSort={newSinceSort}
+          movingKey={movingKey}
+          bulkMoving={Boolean(bulkMove)}
+          selected={selected}
+          readingIds={readingIds}
+          onResort={resort}
+          onMoveReady={() => setConfirmMove(true)}
+          onMove={moveGroup}
+          onReview={(g) => setGroupFiles(g.files)}
+          onBreakUp={(g) => breakUpGroup(g.key)}
+          onRemoveFile={(g, fileId) => removeFromGroup(g.key, fileId)}
+          onAddFiles={(g) => setPickerFor(g.key)}
+          onOpenFile={(id) => setDetailId(id)}
+          onToggle={toggleSelect}
+        />
+      ) : null}
+
       {/* Day by day list */}
-      {loading && files.length === 0 ? (
+      {mode === "auto" ? null : loading && files.length === 0 ? (
         <div className="flex items-center justify-center py-16 text-slate-500">
           <Loader2 className="h-6 w-6 animate-spin mr-2" /> Loading collector uploads...
         </div>
@@ -845,11 +1097,471 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
       <GroupFilesDialog
         files={groupFiles}
         role={role}
+        noteFor={mode === "auto" ? noteForFile : undefined}
         onClose={() => setGroupFiles(null)}
         onFileChanged={updateFile}
         onGrouped={handleGrouped}
       />
+
+      <AttachmentPickerDialog
+        open={Boolean(pickerFor)}
+        role={role}
+        developer={(() => {
+          const f = autoViews.find((g) => g.key === pickerFor)?.files[0]
+          return f ? { developer_tin_id: f.developer_tin_id, developer_name: f.developer_name } : null
+        })()}
+        excludeIds={autoViews.find((g) => g.key === pickerFor)?.fileIds || []}
+        noteFor={noteForFile}
+        onClose={() => setPickerFor(null)}
+        onPick={(picked) => pickerFor && addToGroup(pickerFor, picked)}
+      />
+
+      <Dialog open={confirmMove} onOpenChange={(o) => !o && !bulkMove && setConfirmMove(false)}>
+        <DialogContent className="max-w-3xl max-h-[85vh] overflow-y-auto bg-white text-slate-900">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-[#001f3f]">
+              <ArrowRight className="h-5 w-5 text-emerald-600" />
+              Move {readyGroups.length} group{readyGroups.length === 1 ? "" : "s"} to Cheque Verification?
+            </DialogTitle>
+            <DialogDescription>
+              Each group becomes one Cheque Verification record with its files attached, then follows the usual Review → Verify →
+              Convert to Sale steps. Only groups whose amounts check out are moved; the rest stay here for you to review.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="divide-y rounded-lg border">
+            {readyGroups.map((g) => (
+              <div key={g.key} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-xs">
+                <span className="font-semibold text-slate-400">#{g.index}</span>
+                <span className="font-semibold text-slate-900">{g.developerName || "No developer"}</span>
+                <span className="text-slate-600">{groupTotalsText(g.draft)}</span>
+                <span className="ml-auto text-slate-400">
+                  {g.files.length} file{g.files.length === 1 ? "" : "s"}
+                </span>
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+            {bulkMove && (
+              <span className="mr-auto flex items-center gap-1.5 text-xs text-slate-600">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Moving {bulkMove.done + 1 > bulkMove.total ? bulkMove.total : bulkMove.done + 1} of {bulkMove.total}...
+              </span>
+            )}
+            <Button variant="outline" onClick={() => setConfirmMove(false)} disabled={Boolean(bulkMove)}>
+              Cancel
+            </Button>
+            <Button className="bg-emerald-600 hover:bg-emerald-700 text-white" onClick={moveReadyGroups} disabled={Boolean(bulkMove) || readyGroups.length === 0}>
+              {bulkMove ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <ArrowRight className="h-4 w-4 mr-1.5" />}
+              Move {readyGroups.length} group{readyGroups.length === 1 ? "" : "s"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
+  )
+}
+
+function groupTotalsText(draft: GroupDraft): string {
+  const parts: string[] = []
+  if (draft.invoice_number) parts.push(`Invoice #${draft.invoice_number}`)
+  const money = (label: string, v: string) => {
+    const n = parseMoney(v)
+    if (n !== null) parts.push(`${label} ${formatPeso(n)}`)
+  }
+  money("Invoice", draft.commission_amount)
+  money("EWT", draft.withholding_tax)
+  money("Check", draft.cheque_amount)
+  money("Deposit", draft.deposit_amount)
+  return parts.join(" · ")
+}
+
+// ---------------------------------------------------------------------------
+// Auto Sort view
+// ---------------------------------------------------------------------------
+
+const CONFIDENCE_BADGE: Record<MatchConfidence, { label: string; className: string; title: string }> = {
+  high: {
+    label: "Strong match",
+    className: "border-emerald-300 bg-emerald-50 text-emerald-800",
+    title: "The documents share a number, or the amounts match exactly",
+  },
+  medium: {
+    label: "Likely match",
+    className: "border-sky-300 bg-sky-50 text-sky-800",
+    title: "Matched by amounts (e.g. the invoice less a standard EWT rate equals the check)",
+  },
+  low: {
+    label: "Check carefully",
+    className: "border-amber-300 bg-amber-50 text-amber-900",
+    title: "Another file has the same amount: make sure this is the right match",
+  },
+}
+
+function AutoSortView({
+  loading,
+  truncated,
+  pendingCount,
+  groups,
+  totalGroups,
+  readyCount,
+  unmatched,
+  attention,
+  edited,
+  newSinceSort,
+  movingKey,
+  bulkMoving,
+  selected,
+  readingIds,
+  onResort,
+  onMoveReady,
+  onMove,
+  onReview,
+  onBreakUp,
+  onRemoveFile,
+  onAddFiles,
+  onOpenFile,
+  onToggle,
+}: {
+  loading: boolean
+  truncated: boolean
+  pendingCount: number
+  groups: AutoGroupView[]
+  totalGroups: number
+  readyCount: number
+  unmatched: CollectorUploadFile[]
+  attention: CollectorUploadFile[]
+  edited: boolean
+  newSinceSort: number
+  movingKey: string | null
+  bulkMoving: boolean
+  selected: Set<string>
+  readingIds: Set<string>
+  onResort: () => void
+  onMoveReady: () => void
+  onMove: (g: AutoGroupView) => void
+  onReview: (g: AutoGroupView) => void
+  onBreakUp: (g: AutoGroupView) => void
+  onRemoveFile: (g: AutoGroupView, fileId: string) => void
+  onAddFiles: (g: AutoGroupView) => void
+  onOpenFile: (fileId: string) => void
+  onToggle: (fileId: string, on?: boolean) => void
+}) {
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-16 text-slate-500">
+        <Loader2 className="h-6 w-6 animate-spin mr-2" /> Loading collector uploads...
+      </div>
+    )
+  }
+  if (pendingCount === 0) {
+    return (
+      <Card>
+        <CardContent className="py-14 text-center text-slate-500">
+          <Inbox className="h-10 w-10 mx-auto text-slate-300 mb-2" />
+          <p className="font-medium text-slate-700">No files waiting to be grouped</p>
+          <p className="text-xs mt-1">New uploads from the Collector app are sorted here as soon as the AI has read them.</p>
+        </CardContent>
+      </Card>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      <Card className="border-indigo-200">
+        <CardContent className="p-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 font-semibold text-[#001f3f]">
+                <Wand2 className="h-4 w-4 text-indigo-600" /> Auto Sort
+              </div>
+              <p className="text-xs text-slate-600">
+                {pendingCount} pending file{pendingCount === 1 ? "" : "s"} → <strong>{totalGroups}</strong> group{totalGroups === 1 ? "" : "s"}
+                {totalGroups > 0 && <> (<strong className="text-emerald-700">{readyCount} ready to move</strong>)</>} ·{" "}
+                {unmatched.length} not matched yet · {attention.length} need a type or a reading
+              </p>
+              <p className="text-[11px] text-slate-500">
+                Grouped by shared invoice / check / voucher numbers, and by amounts: the check equals the invoice, or the invoice less EWT;
+                one check may pay several invoices. Review each group, add or remove files, then move it.
+              </p>
+              {newSinceSort > 0 && (
+                <p className="text-[11px] font-medium text-amber-800">
+                  {newSinceSort} new file{newSinceSort === 1 ? "" : "s"} came in since you changed the groups. They are under Not matched yet;
+                  Re-sort to match them.
+                </p>
+              )}
+              {truncated && <p className="text-[11px] text-amber-700">Only the first {MAX_FILES.toLocaleString()} pending files were sorted. Use the filters to narrow the list.</p>}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button type="button" size="sm" variant="outline" onClick={onResort} disabled={bulkMoving} title={edited ? "Sort again from scratch (undoes your changes to the groups)" : "Sort again"}>
+                <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> {edited ? "Re-sort (undo my changes)" : "Re-sort"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                disabled={readyCount === 0 || bulkMoving}
+                onClick={onMoveReady}
+              >
+                <ArrowRight className="h-3.5 w-3.5 mr-1.5" /> Move {readyCount} ready group{readyCount === 1 ? "" : "s"} to Cheque Verification
+              </Button>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {groups.length > 0 ? (
+        <div className="space-y-3">
+          {groups.map((g) => (
+            <AutoGroupCard
+              key={g.key}
+              group={g}
+              moving={movingKey === g.key}
+              disabled={bulkMoving || (movingKey !== null && movingKey !== g.key)}
+              readingIds={readingIds}
+              onMove={() => onMove(g)}
+              onReview={() => onReview(g)}
+              onBreakUp={() => onBreakUp(g)}
+              onRemoveFile={(id) => onRemoveFile(g, id)}
+              onAddFiles={() => onAddFiles(g)}
+              onOpenFile={onOpenFile}
+            />
+          ))}
+        </div>
+      ) : (
+        totalGroups === 0 && (
+          <p className="rounded-lg border border-dashed bg-white px-4 py-6 text-center text-sm text-slate-500">
+            Nothing could be matched automatically yet. Select files below and use Group selected, or wait for the matching check / deposit.
+          </p>
+        )
+      )}
+
+      {unmatched.length > 0 && (
+        <LeftoverSection
+          title={`Not matched yet (${unmatched.length})`}
+          hint="Read and sorted, but nothing matched them yet: e.g. an invoice whose check has not come in. Tick files to group them yourself, or use Add attachments on a group."
+          files={unmatched}
+          selected={selected}
+          readingIds={readingIds}
+          onToggle={onToggle}
+          onOpen={onOpenFile}
+        />
+      )}
+      {attention.length > 0 && (
+        <LeftoverSection
+          title={`Need a type or a reading (${attention.length})`}
+          hint={`"Other", unreadable, or not read by the AI yet. Open a file to choose what it is or read it again; it is then sorted automatically.`}
+          tone="amber"
+          files={attention}
+          selected={selected}
+          readingIds={readingIds}
+          onToggle={onToggle}
+          onOpen={onOpenFile}
+        />
+      )}
+    </div>
+  )
+}
+
+function AutoGroupCard({
+  group,
+  moving,
+  disabled,
+  readingIds,
+  onMove,
+  onReview,
+  onBreakUp,
+  onRemoveFile,
+  onAddFiles,
+  onOpenFile,
+}: {
+  group: AutoGroupView
+  moving: boolean
+  disabled: boolean
+  readingIds: Set<string>
+  onMove: () => void
+  onReview: () => void
+  onBreakUp: () => void
+  onRemoveFile: (fileId: string) => void
+  onAddFiles: () => void
+  onOpenFile: (fileId: string) => void
+}) {
+  const badge = CONFIDENCE_BADGE[group.confidence]
+  const totals = groupTotalsText({ ...group.draft, invoice_number: "" })
+  return (
+    <Card className={group.ready ? "border-emerald-200" : group.kind === "matched" ? "border-sky-200" : "border-slate-200"}>
+      <CardContent className="p-3 space-y-2">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="font-semibold text-slate-900">
+              <span className="mr-1.5 text-slate-400">#{group.index}</span>
+              {group.developerName || "No developer"}
+              {group.draft.invoice_number && <span className="ml-2 text-xs font-medium text-slate-500">Invoice #{group.draft.invoice_number}</span>}
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+              {group.changed ? (
+                <Badge variant="outline" className="text-[10px] border-indigo-300 bg-indigo-50 text-indigo-800">
+                  Changed by you
+                </Badge>
+              ) : (
+                <Badge variant="outline" className={`text-[10px] ${badge.className}`} title={badge.title}>
+                  {badge.label}
+                </Badge>
+              )}
+              {group.kind !== "matched" && (
+                <Badge variant="outline" className="text-[10px] border-amber-300 bg-amber-50 text-amber-900">
+                  {group.kind === "no_payment" ? "No check / deposit yet" : "No invoice yet"}
+                </Badge>
+              )}
+              {group.ready && (
+                <Badge variant="outline" className="text-[10px] border-emerald-300 bg-emerald-50 text-emerald-800">
+                  Ready to move
+                </Badge>
+              )}
+              <span className="text-[11px] text-slate-500">
+                {group.files.length} file{group.files.length === 1 ? "" : "s"}
+              </span>
+            </div>
+          </div>
+          {totals && <div className="text-xs font-medium text-slate-700">{totals}</div>}
+        </div>
+
+        {group.reasons.length > 0 && (
+          <div className="flex items-start gap-1.5 text-[11px] text-indigo-800">
+            <Link2 className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            <span>{group.reasons.join(" · ")}</span>
+          </div>
+        )}
+        {group.warnings.map((w) => (
+          <div key={w.text} className="flex items-start gap-1.5 rounded-md bg-amber-50 px-2.5 py-1 text-[11px] text-amber-900">
+            <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            {w.text}
+          </div>
+        ))}
+
+        <div className="flex gap-2 overflow-x-auto pb-1">
+          {group.files.map((f) => (
+            <div key={f.id} className="relative w-40 shrink-0 overflow-hidden rounded-lg border bg-white">
+              <button type="button" onClick={() => onOpenFile(f.id)} className="block w-full" title="Open the file">
+                <FileThumb file={f} />
+              </button>
+              <button
+                type="button"
+                onClick={() => onRemoveFile(f.id)}
+                disabled={disabled || moving}
+                className="absolute left-1.5 top-1.5 rounded-full bg-white/90 p-1 text-slate-500 shadow hover:text-rose-700"
+                title="Take this file out of the group"
+                aria-label={`Take ${f.file_name} out of the group`}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+              <div className="absolute right-1.5 top-1.5">
+                <ReadStatusChip file={f} reading={readingIds.has(f.id)} />
+              </div>
+              <button type="button" onClick={() => onOpenFile(f.id)} className="block w-full p-2 text-left space-y-1">
+                <CategoryBadge category={f.doc_category} />
+                <div className="text-[11px] leading-snug text-slate-800 min-h-[2.2em]">
+                  {fileKeyFacts(f)
+                    .slice(0, 3)
+                    .map((t) => (
+                      <div key={t} className="truncate" title={t}>
+                        {t}
+                      </div>
+                    ))}
+                </div>
+                <div className="truncate text-[10px] text-slate-400">
+                  {f.batch_date || ""} · {f.collector_name || "Collector"}
+                </div>
+              </button>
+            </div>
+          ))}
+          <button
+            type="button"
+            onClick={onAddFiles}
+            disabled={disabled || moving}
+            className="flex w-32 shrink-0 flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed border-indigo-200 text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+          >
+            <Paperclip className="h-5 w-5" />
+            Add attachments
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button type="button" size="sm" variant="ghost" className="text-slate-500" onClick={onBreakUp} disabled={disabled || moving} title="Undo this group: its files go back to Not matched yet">
+            <Unlink className="h-3.5 w-3.5 mr-1" /> Break up
+          </Button>
+          {group.ready ? (
+            <>
+              <Button type="button" size="sm" variant="outline" onClick={onReview} disabled={disabled || moving}>
+                <Layers className="h-3.5 w-3.5 mr-1" /> Review &amp; edit
+              </Button>
+              <Button type="button" size="sm" className="bg-emerald-600 hover:bg-emerald-700 text-white" onClick={onMove} disabled={disabled || moving}>
+                {moving ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <ArrowRight className="h-3.5 w-3.5 mr-1" />}
+                Move to Cheque Verification
+              </Button>
+            </>
+          ) : (
+            <Button type="button" size="sm" className="bg-indigo-600 hover:bg-indigo-700 text-white" onClick={onReview} disabled={disabled || moving}>
+              <Layers className="h-3.5 w-3.5 mr-1" /> Review &amp; move
+            </Button>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function LeftoverSection({
+  title,
+  hint,
+  tone = "slate",
+  files,
+  selected,
+  readingIds,
+  onToggle,
+  onOpen,
+}: {
+  title: string
+  hint: string
+  tone?: "slate" | "amber"
+  files: CollectorUploadFile[]
+  selected: Set<string>
+  readingIds: Set<string>
+  onToggle: (fileId: string, on?: boolean) => void
+  onOpen: (fileId: string) => void
+}) {
+  const byDeveloper = new Map<string, { name: string | null; files: CollectorUploadFile[] }>()
+  for (const f of files) {
+    const key = developerOf(f)
+    if (!byDeveloper.has(key)) byDeveloper.set(key, { name: f.developer_name, files: [] })
+    byDeveloper.get(key)!.files.push(f)
+  }
+  return (
+    <section className="space-y-2">
+      <div className="border-b pb-1">
+        <h3 className={`font-bold ${tone === "amber" ? "text-amber-900" : "text-[#001f3f]"}`}>{title}</h3>
+        <p className="text-[11px] text-slate-500">{hint}</p>
+      </div>
+      {Array.from(byDeveloper.entries()).map(([key, dev]) => (
+        <Card key={key}>
+          <CardContent className="p-3 space-y-2">
+            <div className="text-sm font-semibold text-slate-900">
+              {dev.name || "No developer"} <span className="text-xs font-normal text-slate-500">· {dev.files.length} file{dev.files.length === 1 ? "" : "s"}</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-2">
+              {dev.files.map((f) => (
+                <FileTile
+                  key={f.id}
+                  file={f}
+                  selected={selected.has(f.id)}
+                  reading={readingIds.has(f.id)}
+                  onToggle={(on) => onToggle(f.id, on)}
+                  onOpen={() => onOpen(f.id)}
+                />
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      ))}
+    </section>
   )
 }
 
@@ -1008,61 +1720,6 @@ function FileTile({
           {file.document_date ? ` · Doc ${file.document_date}` : ""}
         </div>
       </button>
-    </div>
-  )
-}
-
-function SuggestionRow({
-  suggestion,
-  fileById,
-  onReview,
-  onSelect,
-  onDismiss,
-  onOpenFile,
-}: {
-  suggestion: GroupSuggestion
-  fileById: Map<string, CollectorUploadFile>
-  onReview: () => void
-  onSelect: () => void
-  onDismiss: () => void
-  onOpenFile: (id: string) => void
-}) {
-  const files = suggestion.fileIds.map((id) => fileById.get(id)).filter(Boolean) as CollectorUploadFile[]
-  const total = files.find((f) => f.doc_category === "deposit_slip")?.deposit_amount ?? files.find((f) => f.doc_category === "cheque")?.check_amount ?? null
-  return (
-    <div className="flex flex-col lg:flex-row lg:items-center gap-2 rounded-lg border bg-white p-2.5">
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="text-sm font-semibold text-slate-900">
-          {suggestion.developerName || "No developer"}
-          {total !== null && <span className="ml-2 text-xs font-medium text-slate-500">{formatPeso(total)}</span>}
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {files.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => onOpenFile(f.id)}
-              className="inline-flex items-center gap-1 rounded-md border bg-slate-50 px-1.5 py-0.5 text-[11px] hover:bg-slate-100"
-              title="Open the file"
-            >
-              <CategoryBadge category={f.doc_category} />
-              <span className="text-slate-700">{fileKeyFacts(f)[0] || f.file_name}</span>
-            </button>
-          ))}
-        </div>
-        <div className="text-[11px] text-indigo-800">{suggestion.reasons.join(" · ")}</div>
-      </div>
-      <div className="flex items-center gap-1.5 shrink-0">
-        <Button size="sm" className="bg-indigo-600 hover:bg-indigo-700 text-white" onClick={onReview}>
-          <Layers className="h-3.5 w-3.5 mr-1" /> Review &amp; group
-        </Button>
-        <Button size="sm" variant="outline" onClick={onSelect}>
-          Select
-        </Button>
-        <Button size="sm" variant="ghost" className="px-2 text-slate-400" onClick={onDismiss} title="Hide this suggestion">
-          <X className="h-4 w-4" />
-        </Button>
-      </div>
     </div>
   )
 }

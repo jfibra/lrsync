@@ -8,27 +8,27 @@ import {
   COLLECTOR_DOC_CATEGORIES,
   COLLECTOR_READING_FIELDS,
   COLLECTOR_UPLOAD_FILES_TABLE,
+  COLLECTOR_UPLOAD_FILE_COLUMNS,
   buildGroupDraft,
-  buildMergePayload,
-  buildNewRecordPayload,
   buildUngroupPayload,
   checkGroupDraft,
+  explainGroup,
   fileKeyFacts,
-  findConnection,
   formatPeso,
   getCategoryInfo,
   isStuckReading,
   type CollectorDocCategory,
   type CollectorUploadFile,
   type GroupActor,
-  type GroupDeveloper,
   type GroupDraft,
   type GroupDraftField,
 } from "@/lib/collector-uploads"
+import { groupFilesIntoRecord, type GroupLogUser } from "@/lib/collector-uploads-client"
 import { AttachmentViewer } from "@/components/attachment-viewer"
 import { formatS3Url, getThumbnailUrl } from "@/utils/s3-url"
 import { logNotification } from "@/utils/logNotification"
 import { Badge } from "@/components/ui/badge"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -37,13 +37,17 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ExternalLink,
   FileText,
   Layers,
   Link2,
   Loader2,
+  Paperclip,
+  Plus,
   RefreshCw,
+  Search,
   Trash2,
   Undo2,
   X,
@@ -153,7 +157,7 @@ export function FileThumb({ file, size = "md" }: { file: CollectorUploadFile; si
 // Database actions (as the signed-in staff user; RLS applies)
 // ---------------------------------------------------------------------------
 
-function actorFromAuth(profile: any, user: any, role: StaffRole): GroupActor {
+export function actorFromAuth(profile: any, user: any, role: StaffRole): GroupActor {
   return {
     uuid: user?.id || "",
     name: profile?.full_name || profile?.email || user?.email || "Accounting",
@@ -161,16 +165,60 @@ function actorFromAuth(profile: any, user: any, role: StaffRole): GroupActor {
   }
 }
 
+export function logUserFrom(profile: any, user: any): GroupLogUser {
+  return {
+    email: profile?.email || user?.email || "",
+    name: profile?.full_name || user?.email || "Accounting",
+    uuid: profile?.id || user?.id || "",
+  }
+}
+
 function logAction(profile: any, user: any, action: string, description: string, meta: Record<string, unknown>) {
+  const who = logUserFrom(profile, user)
   logNotification(supabase, {
     action,
     description,
     meta: JSON.stringify(meta),
     user_agent: typeof window !== "undefined" ? window.navigator.userAgent : "server",
-    user_email: profile?.email || user?.email || "",
-    user_name: profile?.full_name || user?.email || "Accounting",
-    user_uuid: profile?.id || user?.id || "",
+    user_email: who.email,
+    user_name: who.name,
+    user_uuid: who.uuid,
   }).catch(() => {})
+}
+
+/** Search across a file's developer, collector, numbers, banks and amounts (every word must match). */
+export function fileMatchesSearch(file: CollectorUploadFile, q: string): boolean {
+  if (!q) return true
+  const hay = [
+    file.developer_name,
+    file.collector_name,
+    file.file_name,
+    file.reference_number,
+    file.invoice_number,
+    file.voucher_number,
+    file.check_number,
+    file.check_bank,
+    file.deposit_bank,
+    file.deposit_reference,
+    file.payor_name,
+    file.buyer_name,
+    file.project_name,
+    file.ai_summary,
+    ...(file.related_numbers || []).map((r) => r.value),
+    file.amount !== null ? String(file.amount) : null,
+    file.check_amount !== null ? String(file.check_amount) : null,
+    file.deposit_amount !== null ? String(file.deposit_amount) : null,
+    file.gross_amount !== null ? String(file.gross_amount) : null,
+    file.net_amount !== null ? String(file.net_amount) : null,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase()
+  return q
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((term) => hay.includes(term.replace(/,/g, "")))
 }
 
 export async function saveFileCategory(fileId: string, category: CollectorDocCategory): Promise<CollectorUploadFile | null> {
@@ -538,19 +586,21 @@ const WORKFLOW_LABEL: Record<string, string> = {
   converted_to_sale: "Converted",
 }
 
-function developerKeyOf(f: CollectorUploadFile): string {
-  return f.developer_tin_id || `name:${(f.developer_name || "").trim().toLowerCase()}`
+function developerKeyOf(d: { developer_tin_id: string | null; developer_name: string | null }): string {
+  return d.developer_tin_id || `name:${(d.developer_name || "").trim().toLowerCase()}`
 }
 
 interface GroupFilesDialogProps {
   files: CollectorUploadFile[] | null
   role: StaffRole
+  /** a short note on a file in the attachment picker, e.g. "In group #3" */
+  noteFor?: (fileId: string) => string | null
   onClose: () => void
   onFileChanged: (file: CollectorUploadFile) => void
   onGrouped: (record: CollectorTransaction, fileIds: string[], mode: "new" | "existing") => void
 }
 
-export function GroupFilesDialog({ files, role, onClose, onFileChanged, onGrouped }: GroupFilesDialogProps) {
+export function GroupFilesDialog({ files, role, noteFor, onClose, onFileChanged, onGrouped }: GroupFilesDialogProps) {
   const { profile, user } = useAuth()
   const [items, setItems] = useState<CollectorUploadFile[]>([])
   const [mode, setMode] = useState<"new" | "existing">("new")
@@ -562,6 +612,7 @@ export function GroupFilesDialog({ files, role, onClose, onFileChanged, onGroupe
   const [recordId, setRecordId] = useState("")
   const [saving, setSaving] = useState(false)
   const [categoryBusy, setCategoryBusy] = useState<string | null>(null)
+  const [pickerOpen, setPickerOpen] = useState(false)
 
   const open = Boolean(files)
   const actor = actorFromAuth(profile, user, role)
@@ -576,6 +627,7 @@ export function GroupFilesDialog({ files, role, onClose, onFileChanged, onGroupe
     setDevKey(files[0] ? developerKeyOf(files[0]) : "")
     setRecordId("")
     setSaving(false)
+    setPickerOpen(false)
   }, [files])
 
   // Re-fill the fields the user has not typed in when the files or their types change
@@ -632,15 +684,7 @@ export function GroupFilesDialog({ files, role, onClose, onFileChanged, onGroupe
     }
   }, [open, mode, developer?.key, developer?.developer_tin_id, developer?.developer_name, role, profile?.assigned_area])
 
-  const connections = useMemo(() => {
-    const reasons: string[] = []
-    for (let i = 0; i < items.length; i++) {
-      for (let j = i + 1; j < items.length; j++) {
-        for (const r of findConnection(items[i], items[j]).reasons) if (!reasons.includes(r)) reasons.push(r)
-      }
-    }
-    return reasons
-  }, [items])
+  const connections = useMemo(() => explainGroup(items), [items])
   const checks = useMemo(() => checkGroupDraft(draft, items), [draft, items])
   const selectedRecord = records.find((r) => r.id === recordId) || null
 
@@ -662,106 +706,36 @@ export function GroupFilesDialog({ files, role, onClose, onFileChanged, onGroupe
     setItems((prev) => (prev.length <= 1 ? prev : prev.filter((f) => f.id !== fileId)))
   }
 
+  const addItems = (picked: CollectorUploadFile[]) => {
+    setItems((prev) => [...prev, ...picked.filter((p) => !prev.some((f) => f.id === p.id))])
+    setPickerOpen(false)
+  }
+
   const save = async () => {
     if (items.length === 0 || !developer) return
-    const unsorted = items.filter((f) => !getCategoryInfo(f.doc_category)?.txColumn)
-    if (unsorted.length > 0) {
-      toast.error(`Choose what ${unsorted.length === 1 ? "this file is" : "these files are"} first: ${unsorted.map((f) => f.file_name).join(", ")}`)
-      return
-    }
     if (mode === "existing" && !selectedRecord) {
       toast.error("Choose the record to add these files to.")
       return
     }
     setSaving(true)
-    const ids = items.map((f) => f.id)
-    const nowIso = new Date().toISOString()
     try {
-      // Someone else may have grouped one of these files in the meantime
-      const { data: fresh, error: freshErr } = await supabase
-        .from(COLLECTOR_UPLOAD_FILES_TABLE)
-        .select("id, group_id, is_deleted")
-        .in("id", ids)
-      if (freshErr) throw freshErr
-      const taken = (fresh || []).filter((f: any) => f.group_id || f.is_deleted)
-      if (taken.length > 0 || (fresh || []).length < ids.length) {
-        toast.error("Some of these files were just grouped or removed by someone else. Refresh and try again.")
+      const result = await groupFilesIntoRecord({
+        files: items,
+        draft,
+        actor,
+        developer: { developer_tin_id: developer.developer_tin_id, developer_name: developer.developer_name },
+        mode,
+        recordId: selectedRecord?.id,
+        logAs: logUserFrom(profile, user),
+      })
+      if ("error" in result) {
+        toast.error(result.error)
         return
       }
-
-      let record: CollectorTransaction
-      if (mode === "new") {
-        const dev: GroupDeveloper = {
-          developer_tin_id: developer.developer_tin_id,
-          developer_name: developer.developer_name,
-          developer_tin: null,
-          developer_substreet_street_brgy: null,
-          developer_district_city_zip: null,
-        }
-        if (developer.developer_tin_id) {
-          const { data: listing } = await supabase
-            .from("taxpayer_listings")
-            .select("tin, registered_name, substreet_street_brgy, district_city_zip")
-            .eq("id", developer.developer_tin_id)
-            .maybeSingle()
-          if (listing) {
-            dev.developer_name = (listing as any).registered_name || dev.developer_name
-            dev.developer_tin = (listing as any).tin || null
-            dev.developer_substreet_street_brgy = (listing as any).substreet_street_brgy || null
-            dev.developer_district_city_zip = (listing as any).district_city_zip || null
-          }
-        }
-        const payload = buildNewRecordPayload({ draft, files: items, developer: dev, actor, nowIso })
-        const { data, error } = await supabase.from("collector_transactions").insert([payload]).select("*").single()
-        if (error) throw error
-        record = data as CollectorTransaction
-      } else {
-        const { data: current, error: curErr } = await supabase
-          .from("collector_transactions")
-          .select("*")
-          .eq("id", selectedRecord!.id)
-          .single()
-        if (curErr) throw curErr
-        const tx = current as CollectorTransaction
-        if (tx.workflow_status === "converted_to_sale" || tx.is_deleted) {
-          toast.error("That record was converted to a sale or deleted. Choose another one.")
-          return
-        }
-        const payload = buildMergePayload({ record: tx, draft, files: items, actor, nowIso })
-        const { data, error } = await supabase.from("collector_transactions").update(payload).eq("id", tx.id).select("*").single()
-        if (error) throw error
-        record = data as CollectorTransaction
+      if (result.linked < items.length) {
+        toast.warning(`${items.length - result.linked} file(s) could not be linked to the record. Refresh to check.`)
       }
-
-      const { data: linked, error: linkErr } = await supabase
-        .from(COLLECTOR_UPLOAD_FILES_TABLE)
-        .update({ group_id: record.id, grouped_at: nowIso, grouped_by_uuid: actor.uuid || null, grouped_by_name: actor.name })
-        .in("id", ids)
-        .is("group_id", null)
-        .select("id")
-      if (linkErr) throw linkErr
-      if ((linked || []).length < ids.length) {
-        toast.warning(`${ids.length - (linked || []).length} file(s) could not be linked to the record. Refresh to check.`)
-      }
-
-      logAction(
-        profile,
-        user,
-        mode === "new" ? "collector_uploads_grouped" : "collector_uploads_added_to_record",
-        `${mode === "new" ? "Grouped" : "Added"} ${ids.length} collector upload(s) ${mode === "new" ? "into a new" : "to a"} Cheque Verification record for ${record.developer_name || "developer"}${record.cheque_number ? ` (Check #${record.cheque_number})` : ""}`,
-        {
-          collector_transaction_id: record.id,
-          file_ids: ids,
-          workflow_status: record.workflow_status,
-          commission_amount: record.commission_amount,
-          cheque_amount: record.cheque_amount,
-          deposit_amount: record.deposit_amount,
-        }
-      )
-      onGrouped(record, ids, mode)
-    } catch (err: any) {
-      console.error("Group collector uploads failed:", err)
-      toast.error(err?.message || "Could not group the files")
+      onGrouped(result.record, items.map((f) => f.id), mode)
     } finally {
       setSaving(false)
     }
@@ -827,6 +801,16 @@ export function GroupFilesDialog({ files, role, onClose, onFileChanged, onGroupe
                   </div>
                 </div>
               ))}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="w-full border-dashed text-indigo-700 hover:bg-indigo-50"
+                onClick={() => setPickerOpen(true)}
+                disabled={saving}
+              >
+                <Paperclip className="h-3.5 w-3.5 mr-1.5" /> Add attachments from the uploaded files
+              </Button>
             </div>
 
             {connections.length > 0 && (
@@ -985,6 +969,223 @@ export function GroupFilesDialog({ files, role, onClose, onFileChanged, onGroupe
                 {mode === "new" ? "Create record" : "Add to record"}
               </Button>
             </div>
+          </div>
+        </div>
+        <AttachmentPickerDialog
+          open={pickerOpen}
+          role={role}
+          developer={developer}
+          excludeIds={items.map((f) => f.id)}
+          noteFor={noteFor}
+          onClose={() => setPickerOpen(false)}
+          onPick={addItems}
+        />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Attachment picker: more files from what the collectors already uploaded
+// ---------------------------------------------------------------------------
+
+const PICKER_LIMIT = 1000
+
+interface AttachmentPickerDialogProps {
+  open: boolean
+  role: StaffRole
+  /** shows this developer's files first (the "This developer only" switch) */
+  developer: { developer_tin_id: string | null; developer_name: string | null } | null
+  /** files already in the group */
+  excludeIds: string[]
+  /** a short note on a file, e.g. "In group #3" */
+  noteFor?: (fileId: string) => string | null
+  onClose: () => void
+  onPick: (files: CollectorUploadFile[]) => void
+}
+
+/** Lets accounting add more of the pending collector uploads to a group (nothing new is uploaded). */
+export function AttachmentPickerDialog({ open, role, developer, excludeIds, noteFor, onClose, onPick }: AttachmentPickerDialogProps) {
+  const { profile } = useAuth()
+  const [pool, setPool] = useState<CollectorUploadFile[]>([])
+  const [loading, setLoading] = useState(false)
+  const [sameDeveloper, setSameDeveloper] = useState(true)
+  const [searchInput, setSearchInput] = useState("")
+  const [category, setCategory] = useState("all")
+  const [picked, setPicked] = useState<Set<string>>(new Set())
+
+  useEffect(() => {
+    if (!open) return
+    setPicked(new Set())
+    setSearchInput("")
+    setCategory("all")
+    setSameDeveloper(Boolean(developer))
+    let cancelled = false
+    const load = async () => {
+      setLoading(true)
+      let q = supabase
+        .from(COLLECTOR_UPLOAD_FILES_TABLE)
+        .select(COLLECTOR_UPLOAD_FILE_COLUMNS)
+        .eq("is_deleted", false)
+        .is("group_id", null)
+      if (role !== "super_admin" && profile?.assigned_area) q = q.eq("assigned_area", profile.assigned_area)
+      const { data, error } = await q
+        .order("batch_date", { ascending: false })
+        .order("created_at", { ascending: true })
+        .range(0, PICKER_LIMIT - 1)
+      if (cancelled) return
+      setLoading(false)
+      if (error) {
+        toast.error(error.message || "Could not load the uploaded files")
+        return
+      }
+      setPool((data || []) as unknown as CollectorUploadFile[])
+    }
+    load()
+    return () => {
+      cancelled = true
+    }
+    // developer is read once per opening
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, role, profile?.assigned_area])
+
+  const devKey = developer ? developerKeyOf(developer) : null
+  const search = searchInput.trim()
+  const available = useMemo(() => pool.filter((f) => !excludeIds.includes(f.id)), [pool, excludeIds])
+  const list = useMemo(
+    () =>
+      available.filter((f) => {
+        if (sameDeveloper && devKey && developerKeyOf(f) !== devKey) return false
+        if (category === "unsorted" ? getCategoryInfo(f.doc_category)?.txColumn : category !== "all" && f.doc_category !== category) return false
+        return fileMatchesSearch(f, search)
+      }),
+    [available, sameDeveloper, devKey, category, search]
+  )
+  const otherDevelopers = devKey ? available.filter((f) => developerKeyOf(f) !== devKey).length : 0
+
+  const toggle = (id: string) =>
+    setPicked((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-5xl max-h-[90vh] overflow-y-auto bg-white text-slate-900">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2 text-[#001f3f]">
+            <Paperclip className="h-5 w-5 text-indigo-600" /> Add attachments
+          </DialogTitle>
+          <DialogDescription>
+            Pick more of the files the collectors already uploaded (still pending) to put in this group.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-3">
+          <div className="flex flex-col md:flex-row gap-2">
+            <div className="relative flex-1">
+              <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Input
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="Search invoice / check no., bank, amount, collector..."
+                className="pl-9"
+              />
+            </div>
+            {developer && (
+              <label className="flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs text-slate-700">
+                <Checkbox checked={sameDeveloper} onCheckedChange={(v) => setSameDeveloper(Boolean(v))} aria-label="This developer only" />
+                Only {developer.developer_name || "this developer"}
+                {sameDeveloper && otherDevelopers > 0 ? ` (${otherDevelopers} more from other developers)` : ""}
+              </label>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {[{ key: "all", label: "All" }, ...COLLECTOR_DOC_CATEGORIES.filter((c) => c.key !== "other").map((c) => ({ key: c.key, label: c.label })), { key: "unsorted", label: "Other / not sorted" }].map(
+              (c) => (
+                <button
+                  key={c.key}
+                  type="button"
+                  onClick={() => setCategory(c.key)}
+                  className={`rounded-full border px-2.5 py-1 text-xs font-medium ${
+                    category === c.key ? "border-[#001f3f] bg-[#001f3f] text-white" : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  {c.label}
+                </button>
+              )
+            )}
+          </div>
+
+          {loading ? (
+            <div className="flex items-center justify-center py-12 text-slate-500">
+              <Loader2 className="h-5 w-5 animate-spin mr-2" /> Loading the uploaded files...
+            </div>
+          ) : list.length === 0 ? (
+            <p className="py-10 text-center text-sm text-slate-500">
+              {available.length === 0 ? "No other pending files." : "No pending files match. Try another filter."}
+            </p>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+              {list.map((f) => {
+                const on = picked.has(f.id)
+                const note = noteFor?.(f.id)
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => toggle(f.id)}
+                    aria-pressed={on}
+                    className={`relative overflow-hidden rounded-lg border bg-white text-left transition ${on ? "ring-2 ring-indigo-500 border-indigo-400" : "hover:shadow-sm"}`}
+                    title={f.file_name}
+                  >
+                    <FileThumb file={f} />
+                    <span
+                      className={`absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded border shadow ${
+                        on ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-300 bg-white/90"
+                      }`}
+                    >
+                      {on && <Check className="h-3.5 w-3.5" />}
+                    </span>
+                    <span className="absolute right-1.5 top-1.5">
+                      <ReadStatusChip file={f} />
+                    </span>
+                    <div className="p-2 space-y-1">
+                      <CategoryBadge category={f.doc_category} />
+                      <div className="text-[11px] leading-snug text-slate-800 min-h-[2.2em]">
+                        {fileKeyFacts(f).slice(0, 2).map((t) => (
+                          <div key={t} className="truncate">
+                            {t}
+                          </div>
+                        ))}
+                      </div>
+                      {!sameDeveloper && <div className="truncate text-[10px] font-medium text-slate-600">{f.developer_name || "No developer"}</div>}
+                      <div className="truncate text-[10px] text-slate-400">
+                        {f.batch_date || ""} · {f.collector_name || "Collector"}
+                      </div>
+                      {note && <div className="truncate text-[10px] font-medium text-indigo-700">{note}</div>}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+          {pool.length >= PICKER_LIMIT && <p className="text-[11px] text-amber-700">Showing the newest {PICKER_LIMIT.toLocaleString()} pending files. Search to narrow the list.</p>}
+
+          <div className="sticky bottom-0 flex flex-wrap items-center justify-end gap-2 border-t bg-white pt-3">
+            <span className="mr-auto text-xs text-slate-500">{picked.size} selected</span>
+            <Button variant="outline" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button
+              className="bg-indigo-600 hover:bg-indigo-700 text-white"
+              disabled={picked.size === 0}
+              onClick={() => onPick(pool.filter((f) => picked.has(f.id)))}
+            >
+              <Plus className="h-4 w-4 mr-1.5" /> Add {picked.size || ""} attachment{picked.size === 1 ? "" : "s"}
+            </Button>
           </div>
         </div>
       </DialogContent>

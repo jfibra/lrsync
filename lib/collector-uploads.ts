@@ -731,13 +731,15 @@ export function fileKeyFacts(file: CollectorUploadFile): string[] {
 }
 
 // ---------------------------------------------------------------------------
-// "Looks connected": matching numbers and amounts between files
+// Matching: shared document numbers and amounts between files
 // ---------------------------------------------------------------------------
 
 interface NumberRef {
   key: string
   display: string
   label: string
+  /** the file's own number (its invoice no., check no., voucher no., deposit ref.) rather than one it mentions */
+  primary: boolean
 }
 
 /** Normalizes a document number for matching (letters + digits, leading zeros dropped). */
@@ -751,11 +753,27 @@ export function normalizeDocNumber(value: string | null | undefined): string | n
   return /^\d+$/.test(cleaned) ? cleaned.replace(/^0+/, "") || "0" : cleaned
 }
 
+function ownNumbers(file: CollectorUploadFile): Array<string | null> {
+  switch (file.doc_category) {
+    case "invoice":
+      return [file.invoice_number, file.reference_number]
+    case "check_voucher":
+      return [file.voucher_number, file.reference_number, file.check_number]
+    case "cheque":
+      return [file.check_number, file.reference_number]
+    case "deposit_slip":
+      return [file.deposit_reference, file.reference_number]
+    default:
+      return [file.reference_number]
+  }
+}
+
 function fileNumbers(file: CollectorUploadFile): NumberRef[] {
+  const own = new Set(ownNumbers(file).map(normalizeDocNumber).filter(Boolean) as string[])
   const out: NumberRef[] = []
   const push = (value: string | null | undefined, label: string) => {
     const key = normalizeDocNumber(value)
-    if (key && !out.some((n) => n.key === key)) out.push({ key, display: String(value).trim(), label })
+    if (key && !out.some((n) => n.key === key)) out.push({ key, display: String(value).trim(), label, primary: own.has(key) })
   }
   push(file.check_number, "check no.")
   push(file.invoice_number, "invoice no.")
@@ -767,54 +785,21 @@ function fileNumbers(file: CollectorUploadFile): NumberRef[] {
   return out
 }
 
-interface AmountRef {
-  value: number
-  tax: boolean
-}
-
-function fileAmounts(file: CollectorUploadFile): AmountRef[] {
-  const out: AmountRef[] = []
-  const push = (v: number | null | undefined, tax = false) => {
-    const n = Number(v)
-    if (!Number.isFinite(n) || n < 100) return
-    if (!out.some((a) => a.tax === tax && Math.abs(a.value - n) < 0.005)) out.push({ value: Math.round(n * 100) / 100, tax })
-  }
-  push(file.gross_amount)
-  push(file.net_amount)
-  push(file.check_amount)
-  push(file.deposit_amount)
-  push(file.amount, file.doc_category === "doc_2307")
-  push(file.withholding_tax, true)
-  return out
-}
-
 export interface FileConnection {
   /** a shared document number (strong link) */
   strong: boolean
   reasons: string[]
 }
 
-/** Why two files look connected (shared numbers, equal amounts). */
+/** Shared document numbers between two files (check / invoice / voucher no.). */
 export function findConnection(a: CollectorUploadFile, b: CollectorUploadFile): FileConnection {
   const reasons: string[] = []
-  let strong = false
   const bNumbers = fileNumbers(b)
   for (const na of fileNumbers(a)) {
     const nb = bNumbers.find((n) => n.key === na.key)
-    if (nb) {
-      strong = true
-      reasons.push(`Same ${na.label === "document no." ? nb.label : na.label} ${na.display}`)
-    }
+    if (nb) reasons.push(`Same ${na.label === "document no." ? nb.label : na.label} ${na.display}`)
   }
-  const bAmounts = fileAmounts(b)
-  for (const aa of fileAmounts(a)) {
-    const match = bAmounts.find((ab) => ab.tax === aa.tax && Math.abs(ab.value - aa.value) <= 0.01)
-    if (match) {
-      const text = `${aa.tax ? "Same withholding tax" : "Same amount"} ${formatPeso(aa.value)}`
-      if (!reasons.includes(text)) reasons.push(text)
-    }
-  }
-  return { strong, reasons }
+  return { strong: reasons.length > 0, reasons }
 }
 
 function developerKey(file: CollectorUploadFile): string {
@@ -826,37 +811,352 @@ function dayDiff(a: string | null, b: string | null): number {
   return Math.abs(new Date(`${a}T00:00:00Z`).getTime() - new Date(`${b}T00:00:00Z`).getTime()) / 86400000
 }
 
-export interface GroupSuggestion {
-  id: string
+function round2(n: number): number {
+  return Math.round(n * 100) / 100
+}
+
+function positive(v: number | null | undefined): number | null {
+  const n = Number(v)
+  return v !== null && v !== undefined && Number.isFinite(n) && n > 0 ? n : null
+}
+
+// ---- amounts of a set of files ------------------------------------------------
+
+export interface AmountSummary {
+  /** total of the distinct invoices (the same invoice photographed twice counts once) */
+  invoiceTotal: number | null
+  invoiceCount: number
+  /** total of the distinct checks (from the check photos, else from the vouchers) */
+  paid: number | null
+  chequeCount: number
+  deposit: number | null
+  /** gross amount on the check voucher(s) */
+  voucherGross: number | null
+  /** EWT stated on the check voucher(s), else on the 2307(s) */
+  knownEwt: number | null
+}
+
+/** Sums the amounts of distinct documents: files with the same number (or no number) are the same document. */
+function distinctSum(
+  files: CollectorUploadFile[],
+  keyOf: (f: CollectorUploadFile) => string | null,
+  amountOf: (f: CollectorUploadFile) => number | null
+): { total: number | null; count: number } {
+  const seen = new Set<string>()
+  let total = 0
+  let count = 0
+  for (const f of files) {
+    const amt = positive(amountOf(f))
+    if (amt === null) continue
+    const key = keyOf(f)
+    if (key) {
+      if (seen.has(key)) continue
+      seen.add(key)
+    }
+    total += amt
+    count++
+  }
+  return { total: count > 0 ? round2(total) : null, count }
+}
+
+export function summarizeAmounts(files: CollectorUploadFile[]): AmountSummary {
+  const invoices = byCategory(files, "invoice")
+  const vouchers = byCategory(files, "check_voucher")
+  const cheques = byCategory(files, "cheque")
+  const forms2307 = byCategory(files, "doc_2307")
+
+  const inv = distinctSum(
+    invoices,
+    (f) => normalizeDocNumber(f.invoice_number || f.reference_number),
+    (f) => f.gross_amount ?? f.amount
+  )
+  const voucherKey = (f: CollectorUploadFile) => normalizeDocNumber(f.voucher_number || f.reference_number) || normalizeDocNumber(f.check_number)
+  // the check photos' amounts; the vouchers' when no check photo shows one
+  const fromCheques = distinctSum(cheques, (f) => normalizeDocNumber(f.check_number), (f) => f.check_amount ?? f.amount)
+  const chq =
+    fromCheques.total !== null
+      ? fromCheques
+      : distinctSum(vouchers, (f) => normalizeDocNumber(f.check_number) || voucherKey(f), (f) => f.check_amount ?? f.net_amount ?? f.amount)
+  const gross = distinctSum(vouchers, voucherKey, (f) => f.gross_amount)
+  const voucherEwt = distinctSum(vouchers, voucherKey, (f) => f.withholding_tax)
+  const ewt2307 = distinctSum(forms2307, () => null, (f) => f.withholding_tax ?? f.amount)
+
+  return {
+    invoiceTotal: inv.total,
+    invoiceCount: inv.count,
+    paid: chq.total,
+    chequeCount: chq.count,
+    deposit: depositTotal(byCategory(files, "deposit_slip")),
+    voucherGross: gross.total,
+    knownEwt: voucherEwt.total ?? ewt2307.total,
+  }
+}
+
+// ---- invoice vs check: withholding tax ------------------------------------------
+
+/** EWT rates developers withhold on a broker's commission, most common first. */
+export const EWT_RATES = [0.1, 0.15, 0.05, 0.02, 0.01] as const
+const VAT_DIVISOR = 1.12
+
+export interface PaymentExplanation {
+  /** exact: paid the invoice total · known: less the EWT on the voucher / 2307 · rate: less a standard EWT rate */
+  kind: "exact" | "known" | "rate"
+  /** invoice total less the amount paid */
+  ewt: number
+  rate: number | null
+  netOfVat: boolean
+  text: string
+}
+
+/**
+ * How a payment relates to an invoice total: the same amount, the total less the EWT stated on the voucher / 2307,
+ * or the total less a standard EWT rate (on the amount with or without VAT). `tolerance` absorbs centavo rounding.
+ */
+export function explainPayment(
+  invoiceTotal: number | null,
+  paid: number | null,
+  opts: { knownEwt?: number | null; tolerance?: number; paidLabel?: string; rates?: readonly number[] } = {}
+): PaymentExplanation | null {
+  const tol = opts.tolerance ?? 0.1
+  const label = opts.paidLabel || "check"
+  if (invoiceTotal === null || paid === null || !(invoiceTotal > 0) || !(paid > 0)) return null
+  const diff = round2(invoiceTotal - paid)
+  if (Math.abs(diff) <= tol) {
+    return { kind: "exact", ewt: 0, rate: null, netOfVat: false, text: `Invoice ${formatPeso(invoiceTotal)} = ${label} ${formatPeso(paid)}` }
+  }
+  if (diff < 0) return null
+  const known = positive(opts.knownEwt)
+  if (known !== null && Math.abs(diff - known) <= tol) {
+    return {
+      kind: "known",
+      ewt: diff,
+      rate: null,
+      netOfVat: false,
+      text: `Invoice ${formatPeso(invoiceTotal)} less EWT ${formatPeso(known)} = ${label} ${formatPeso(paid)}`,
+    }
+  }
+  for (const rate of opts.rates || EWT_RATES) {
+    for (const netOfVat of [true, false]) {
+      const base = netOfVat ? invoiceTotal / VAT_DIVISOR : invoiceTotal
+      if (Math.abs(diff - base * rate) <= tol) {
+        return {
+          kind: "rate",
+          ewt: diff,
+          rate,
+          netOfVat,
+          text: `Invoice ${formatPeso(invoiceTotal)} less ${Math.round(rate * 100)}% EWT${netOfVat ? " (net of VAT)" : ""} ${formatPeso(diff)} = ${label} ${formatPeso(paid)}`,
+        }
+      }
+    }
+  }
+  return null
+}
+
+/** Why a set of files belongs together: shared numbers, and how the amounts add up. */
+export function explainGroup(files: CollectorUploadFile[]): string[] {
+  const reasons: string[] = []
+  const add = (r: string) => {
+    if (!reasons.includes(r)) reasons.push(r)
+  }
+  for (let i = 0; i < files.length; i++) {
+    for (let j = i + 1; j < files.length; j++) for (const r of findConnection(files[i], files[j]).reasons) add(r)
+  }
+  const s = summarizeAmounts(files)
+  const tol = 0.06 + 0.02 * Math.max(1, s.invoiceCount)
+  if (s.voucherGross !== null && s.invoiceTotal !== null && Math.abs(s.voucherGross - s.invoiceTotal) <= tol) {
+    add(`${s.invoiceCount > 1 ? `The ${s.invoiceCount} invoices add` : "The invoice adds"} up to the voucher's gross ${formatPeso(s.voucherGross)}`)
+  }
+  const payment = s.paid ?? s.deposit
+  const pay = explainPayment(s.invoiceTotal, payment, {
+    knownEwt: s.knownEwt,
+    tolerance: tol,
+    paidLabel: s.paid !== null ? (s.chequeCount > 1 ? `the ${s.chequeCount} checks` : "check") : "deposit",
+  })
+  if (pay) add(s.invoiceCount > 1 ? pay.text.replace(/^Invoice /, `${s.invoiceCount} invoices `) : pay.text)
+  if (s.paid !== null && s.deposit !== null && Math.abs(s.paid - s.deposit) <= 0.01 * Math.max(1, s.chequeCount)) {
+    add(s.chequeCount > 1 ? `Deposit ${formatPeso(s.deposit)} = the ${s.chequeCount} checks` : `Deposit ${formatPeso(s.deposit)} = check`)
+  }
+  const forms2307 = byCategory(files, "doc_2307")
+  const tax2307 = distinctSum(forms2307, () => null, (f) => f.withholding_tax ?? f.amount).total
+  const ewt = positive(s.knownEwt !== null && byCategory(files, "check_voucher").length > 0 ? s.knownEwt : pay?.ewt)
+  if (tax2307 !== null && ewt !== null && Math.abs(tax2307 - ewt) <= 0.1) add(`2307 tax withheld ${formatPeso(tax2307)} = EWT`)
+  return reasons.slice(0, 8)
+}
+
+// ---- auto-sort -----------------------------------------------------------------
+
+/** Files linked by a shared number may be up to this many days apart. */
+export const NUMBER_LINK_MAX_DAYS = 120
+/** Files matched only by amounts may be up to this many days apart (a developer can pay weeks after the invoice). */
+export const AMOUNT_LINK_MAX_DAYS = 45
+/** A check is matched to its deposit slip within this many days. */
+export const DEPOSIT_LINK_MAX_DAYS = 14
+const MAX_DOCS_PER_PAYMENT = 5
+/** One check paying several invoices is looked for among the invoices nearest in date only (sums match by chance otherwise). */
+const MULTI_INVOICE_POOL = 24
+/** EWT rates tried when several invoices add up to one check (fewer rates, fewer chance matches). */
+const MULTI_INVOICE_RATES = [0.1, 0.15] as const
+const SUBSET_SEARCH_BUDGET = 20000
+
+export type MatchConfidence = "high" | "medium" | "low"
+/** matched: invoice + payment · no_payment: invoice(s) without a check / deposit · no_invoice: payment without an invoice */
+export type AutoGroupKind = "matched" | "no_payment" | "no_invoice"
+
+export interface AutoGroup {
+  /** the file ids joined (stable while the group is unchanged) */
+  key: string
   fileIds: string[]
   developerName: string | null
+  kind: AutoGroupKind
+  confidence: MatchConfidence
   reasons: string[]
-  strongLinks: number
-  categories: CollectorDocCategory[]
   latestDate: string | null
 }
 
-/** How far apart (in days) two collector uploads may be and still be suggested together. */
-export const SUGGESTION_MAX_DAY_GAP = 14
+export interface AutoSortResult {
+  /** groups of two or more files */
+  groups: AutoGroup[]
+  /** sorted files nothing matched yet (e.g. an invoice whose check has not come in) */
+  unmatched: string[]
+  /** "Other" or not read by the AI: a person has to say what they are first */
+  needsAttention: string[]
+}
+
+/** A pending file the AI read and sorted into a kind that goes on a Cheque Verification record. */
+export function isSortable(f: CollectorUploadFile): boolean {
+  return !f.is_deleted && !f.group_id && f.status === "completed" && Boolean(getCategoryInfo(f.doc_category)?.txColumn)
+}
+
+const CONFIDENCE_RANK: Record<MatchConfidence, number> = { low: 0, medium: 1, high: 2 }
+const lowerConfidence = (a: MatchConfidence, b: MatchConfidence): MatchConfidence => (CONFIDENCE_RANK[a] <= CONFIDENCE_RANK[b] ? a : b)
+
+interface Comp {
+  id: string
+  files: CollectorUploadFile[]
+  confidence: MatchConfidence
+  notes: string[]
+  dead: boolean
+}
+
+const has = (c: Comp, cat: CollectorDocCategory) => c.files.some((f) => f.doc_category === cat)
+const hasCheque = (c: Comp) => has(c, "cheque") || has(c, "check_voucher")
+const compDates = (c: Comp) => c.files.map((f) => f.batch_date || "").filter(Boolean).sort()
+
+function compGap(a: Comp, b: Comp): number {
+  const da = compDates(a)
+  const db = compDates(b)
+  if (da.length === 0 || db.length === 0) return 0
+  // the closest pair of days between the two
+  if (da[da.length - 1] >= db[0] && db[db.length - 1] >= da[0]) return 0
+  return Math.min(dayDiff(da[da.length - 1], db[0]), dayDiff(db[db.length - 1], da[0]))
+}
+
+/** Subsets of `pool` (at most `maxSize`) whose values add up to something `test` accepts. */
+function findSubsets<T>(
+  pool: T[],
+  value: (t: T) => number,
+  bounds: { min: number; max: number; maxSize: number; minSize?: number },
+  test: (sum: number, items: T[]) => number | null
+): Array<{ items: T[]; score: number }> {
+  const sorted = [...pool].sort((a, b) => value(b) - value(a))
+  const suffix: number[] = new Array(sorted.length + 1).fill(0)
+  for (let i = sorted.length - 1; i >= 0; i--) suffix[i] = suffix[i + 1] + value(sorted[i])
+  const out: Array<{ items: T[]; score: number }> = []
+  let nodes = 0
+  const dfs = (start: number, items: T[], sum: number) => {
+    if (++nodes > SUBSET_SEARCH_BUDGET || out.length >= 40) return
+    if (items.length >= Math.max(1, bounds.minSize || 1) && sum >= bounds.min) {
+      const score = test(sum, items)
+      if (score !== null) out.push({ items: [...items], score })
+    }
+    if (items.length >= bounds.maxSize || sum + suffix[start] < bounds.min) return
+    for (let j = start; j < sorted.length; j++) {
+      const v = value(sorted[j])
+      if (sum + v > bounds.max) continue
+      items.push(sorted[j])
+      dfs(j + 1, items, sum + v)
+      items.pop()
+    }
+  }
+  dfs(0, [], 0)
+  return out
+}
+
+interface Candidate {
+  anchor: Comp
+  members: Comp[]
+  score: number
+}
+
+/** How much worse another possible match may score and still make the chosen one doubtful. */
+const RIVAL_MARGIN = 10
 
 /**
- * Suggests groups of pending files that look connected: same developer, within two weeks, linked by a
- * shared document number (check / invoice / voucher no.) or, between different kinds of documents,
- * by an equal amount. Accounting always reviews a suggestion before grouping.
+ * Takes the best candidates first. When another way to match the same files is nearly as good (another check of the
+ * same amount, another set of invoices that also adds up), the match is marked low confidence.
  */
-export function suggestGroups(files: CollectorUploadFile[]): GroupSuggestion[] {
-  const eligible = files.filter(
-    (f) => !f.is_deleted && !f.group_id && f.status === "completed" && f.doc_category && f.doc_category !== "other"
+function acceptCandidates(candidates: Candidate[], merge: (into: Comp, from: Comp[], c: MatchConfidence, note?: string) => void) {
+  candidates.sort((a, b) => b.score - a.score || a.members.length - b.members.length)
+  const used = new Set<string>()
+  const free = (c: Candidate) => !used.has(c.anchor.id) && c.members.every((m) => !used.has(m.id))
+  for (const cand of candidates) {
+    if (!free(cand)) continue
+    const rival = candidates.some(
+      (o) =>
+        o !== cand &&
+        free(o) &&
+        cand.score - o.score < RIVAL_MARGIN &&
+        (o.anchor === cand.anchor || o.members.some((m) => cand.members.includes(m)))
+    )
+    const confidence: MatchConfidence = rival ? "low" : cand.score >= 88 && cand.members.length === 1 ? "high" : "medium"
+    merge(cand.anchor, cand.members, confidence, rival ? "Other files also add up to this amount: make sure this is the right match" : undefined)
+    used.add(cand.anchor.id)
+    for (const m of cand.members) used.add(m.id)
+  }
+}
+
+function sortGroupFiles(files: CollectorUploadFile[]): CollectorUploadFile[] {
+  return [...files].sort(
+    (x, y) =>
+      (getCategoryInfo(x.doc_category)?.order ?? 9) - (getCategoryInfo(y.doc_category)?.order ?? 9) ||
+      x.created_at.localeCompare(y.created_at) ||
+      x.id.localeCompare(y.id)
   )
+}
+
+function sortDeveloperFiles(files: CollectorUploadFile[]): CollectorUploadFile[] {
+  return [...files].sort(
+    (x, y) =>
+      (x.developer_name || "").localeCompare(y.developer_name || "") ||
+      (getCategoryInfo(x.doc_category)?.order ?? 9) - (getCategoryInfo(y.doc_category)?.order ?? 9) ||
+      x.created_at.localeCompare(y.created_at) ||
+      x.id.localeCompare(y.id)
+  )
+}
+
+/**
+ * Sorts pending files into groups that each become one Cheque Verification record. Per developer:
+ *  1. files that share a document number (a voucher listing the invoice nos., a deposit slip listing the check no.);
+ *  2. a deposit slip with the check(s) it deposits (equal amounts);
+ *  3. a check / voucher / deposit with the invoice(s) it pays: the same total, the total less the EWT on the voucher,
+ *     or the total less a standard EWT rate; one check may pay several invoices;
+ *  4. a 2307 with the group whose EWT it certifies.
+ * Accounting reviews every group before it is moved.
+ */
+export function autoSortFiles(files: CollectorUploadFile[]): AutoSortResult {
+  const pending = files.filter((f) => !f.is_deleted && !f.group_id)
+  const needsAttention = sortDeveloperFiles(pending.filter((f) => !isSortable(f))).map((f) => f.id)
   const byDeveloper = new Map<string, CollectorUploadFile[]>()
-  for (const f of eligible) {
+  for (const f of pending.filter(isSortable)) {
     const key = developerKey(f)
     byDeveloper.set(key, [...(byDeveloper.get(key) || []), f])
   }
 
-  const suggestions: GroupSuggestion[] = []
+  const groups: AutoGroup[] = []
+  const unmatched: CollectorUploadFile[] = []
+
   for (const list of byDeveloper.values()) {
-    if (list.length < 2) continue
+    // 1. Shared numbers
     const parent = new Map<string, string>(list.map((f) => [f.id, f.id]))
     const find = (id: string): string => {
       let root = id
@@ -864,69 +1164,149 @@ export function suggestGroups(files: CollectorUploadFile[]): GroupSuggestion[] {
       parent.set(id, root)
       return root
     }
-    const members = (root: string) => list.filter((f) => find(f.id) === root)
-    const edges: Array<{ a: CollectorUploadFile; b: CollectorUploadFile; conn: FileConnection }> = []
-    for (let i = 0; i < list.length; i++) {
-      for (let j = i + 1; j < list.length; j++) {
-        const a = list[i]
-        const b = list[j]
-        if (dayDiff(a.batch_date, b.batch_date) > SUGGESTION_MAX_DAY_GAP) continue
-        const conn = findConnection(a, b)
-        if (conn.reasons.length > 0) edges.push({ a, b, conn })
+    const index = new Map<string, Array<{ file: CollectorUploadFile; ref: NumberRef }>>()
+    for (const f of list) for (const ref of fileNumbers(f)) index.set(ref.key, [...(index.get(ref.key) || []), { file: f, ref }])
+    for (const entries of index.values()) {
+      if (entries.length < 2 || !entries.some((e) => e.ref.primary)) continue
+      // A number many documents of one kind merely mention (an ATP / permit no. printed on every invoice) links nothing
+      const mentions = new Map<string, number>()
+      for (const e of entries) if (!e.ref.primary) mentions.set(e.file.doc_category || "", (mentions.get(e.file.doc_category || "") || 0) + 1)
+      if (Math.max(0, ...mentions.values()) >= 3) continue
+      const byDate = [...entries].sort((a, b) => (a.file.batch_date || "").localeCompare(b.file.batch_date || ""))
+      for (let i = 1; i < byDate.length; i++) {
+        if (dayDiff(byDate[i - 1].file.batch_date, byDate[i].file.batch_date) > NUMBER_LINK_MAX_DAYS) continue
+        parent.set(find(byDate[i].file.id), find(byDate[i - 1].file.id))
       }
     }
-    // Shared numbers first, then equal amounts (only between different kinds of documents, and never
-    // pulling a second document of the same kind into a group)
-    edges.sort((x, y) => Number(y.conn.strong) - Number(x.conn.strong))
-    const used: typeof edges = []
-    for (const edge of edges) {
-      const ra = find(edge.a.id)
-      const rb = find(edge.b.id)
-      if (ra === rb) {
-        used.push(edge)
-        continue
+    const compMap = new Map<string, Comp>()
+    for (const f of list) {
+      const root = find(f.id)
+      if (!compMap.has(root)) compMap.set(root, { id: root, files: [], confidence: "high", notes: [], dead: false })
+      compMap.get(root)!.files.push(f)
+    }
+    const comps = Array.from(compMap.values())
+    const alive = () => comps.filter((c) => !c.dead)
+    const merge = (into: Comp, from: Comp[], confidence: MatchConfidence, note?: string) => {
+      for (const c of from) {
+        into.files.push(...c.files)
+        into.confidence = lowerConfidence(into.confidence, c.confidence)
+        into.notes.push(...c.notes)
+        c.dead = true
       }
-      if (!edge.conn.strong) {
-        if (edge.a.doc_category === edge.b.doc_category) continue
-        const catsA = new Set(members(ra).map((f) => f.doc_category))
-        if (members(rb).some((f) => catsA.has(f.doc_category))) continue
+      into.confidence = lowerConfidence(into.confidence, confidence)
+      if (note && !into.notes.includes(note)) into.notes.push(note)
+    }
+    const summary = new Map<Comp, AmountSummary>()
+    const sum = (c: Comp) => {
+      if (!summary.has(c)) summary.set(c, summarizeAmounts(c.files))
+      return summary.get(c)!
+    }
+    const resetSummaries = () => summary.clear()
+
+    // 2. Deposit slips with the check(s) they deposit
+    {
+      const candidates: Candidate[] = []
+      const payers = alive().filter((c) => hasCheque(c) && !has(c, "deposit_slip") && sum(c).paid !== null)
+      for (const dep of alive().filter((c) => has(c, "deposit_slip") && !hasCheque(c))) {
+        const target = sum(dep).deposit
+        if (target === null) continue
+        const pool = payers.filter((p) => compGap(dep, p) <= DEPOSIT_LINK_MAX_DAYS)
+        for (const s of findSubsets(pool, (p) => sum(p).paid!, { min: target - 1, max: target + 1, maxSize: MAX_DOCS_PER_PAYMENT }, (total, items) =>
+          Math.abs(total - target) <= 0.01 * items.length ? 100 - 4 * (items.length - 1) - Math.min(8, Math.max(...items.map((i) => compGap(dep, i))) / 2) : null
+        )) {
+          candidates.push({ anchor: dep, members: s.items, score: s.score })
+        }
       }
-      parent.set(ra, rb)
-      used.push(edge)
+      acceptCandidates(candidates, merge)
+      resetSummaries()
     }
 
-    const roots = new Set(list.map((f) => find(f.id)))
-    for (const root of roots) {
-      const group = members(root)
-      if (group.length < 2) continue
-      const categories = Array.from(new Set(group.map((f) => f.doc_category!))).sort(
-        (x, y) => (getCategoryInfo(x)?.order ?? 9) - (getCategoryInfo(y)?.order ?? 9)
-      )
-      if (categories.length < 2) continue
-      const ids = new Set(group.map((f) => f.id))
-      const groupEdges = used.filter((e) => ids.has(e.a.id) && ids.has(e.b.id))
-      const reasons: string[] = []
-      for (const e of groupEdges) for (const r of e.conn.reasons) if (!reasons.includes(r)) reasons.push(r)
-      const sorted = [...group].sort(
-        (x, y) => (getCategoryInfo(x.doc_category)?.order ?? 9) - (getCategoryInfo(y.doc_category)?.order ?? 9)
-      )
-      suggestions.push({
-        id: sorted.map((f) => f.id).join("|"),
+    // 3. Checks / vouchers / deposits with the invoice(s) they pay
+    {
+      const candidates: Candidate[] = []
+      const invoiceOnly = alive().filter((c) => has(c, "invoice") && !hasCheque(c) && !has(c, "deposit_slip") && sum(c).invoiceTotal !== null)
+      for (const pay of alive().filter((c) => !has(c, "invoice") && (hasCheque(c) || has(c, "deposit_slip")))) {
+        const s = sum(pay)
+        const amount = s.paid ?? s.deposit
+        if (amount === null) continue
+        const paidLabel = s.paid !== null ? "check" : "deposit"
+        const max = Math.max(s.voucherGross ?? 0, amount / (1 - Math.max(...EWT_RATES))) + 1
+        const pool = invoiceOnly.filter((c) => compGap(pay, c) <= AMOUNT_LINK_MAX_DAYS && sum(c).invoiceTotal! <= max)
+        const test = (total: number, items: Comp[]) => {
+          const tol = 0.06 + 0.02 * items.length
+          let score: number | null = null
+          if (s.voucherGross !== null && Math.abs(total - s.voucherGross) <= tol) score = 95
+          else {
+            const e = explainPayment(total, amount, {
+              knownEwt: s.knownEwt,
+              tolerance: tol,
+              paidLabel,
+              rates: items.length > 1 ? MULTI_INVOICE_RATES : EWT_RATES,
+            })
+            // a voucher whose gross does not match these invoices probably pays others too
+            if (e) score = (e.kind === "known" ? 92 : e.kind === "exact" ? 90 : e.rate === 0.1 || e.rate === 0.15 ? 80 : 70) - (s.voucherGross !== null ? 10 : 0)
+          }
+          if (score === null) return null
+          return score - 6 * (items.length - 1) - Math.min(10, Math.max(...items.map((i) => compGap(pay, i))) / 3)
+        }
+        for (const c of pool) {
+          const score = test(sum(c).invoiceTotal!, [c])
+          if (score !== null) candidates.push({ anchor: pay, members: [c], score })
+        }
+        const near = [...pool].sort((a, b) => compGap(pay, a) - compGap(pay, b)).slice(0, MULTI_INVOICE_POOL)
+        for (const f of findSubsets(near, (c) => sum(c).invoiceTotal!, { min: amount - 1, max, maxSize: MAX_DOCS_PER_PAYMENT, minSize: 2 }, test)) {
+          candidates.push({ anchor: pay, members: f.items, score: f.score })
+        }
+      }
+      acceptCandidates(candidates, merge)
+      resetSummaries()
+    }
+
+    // 4. 2307s with the group whose EWT they certify
+    for (const form of alive().filter((c) => c.files.every((f) => f.doc_category === "doc_2307"))) {
+      const tax = distinctSum(form.files, () => null, (f) => f.withholding_tax ?? f.amount).total
+      if (tax === null) continue
+      const matches = alive().filter((c) => {
+        if (c === form || !has(c, "invoice") || compGap(form, c) > AMOUNT_LINK_MAX_DAYS) return false
+        const s = sum(c)
+        const ewt = s.knownEwt ?? explainPayment(s.invoiceTotal, s.paid ?? s.deposit, { tolerance: 0.1 + 0.02 * s.invoiceCount })?.ewt ?? null
+        return ewt !== null && ewt > 0 && Math.abs(ewt - tax) <= 0.1
+      })
+      if (matches.length === 1) {
+        merge(matches[0], [form], "medium")
+        resetSummaries()
+      }
+    }
+
+    for (const c of alive()) {
+      if (c.files.length === 1) {
+        unmatched.push(c.files[0])
+        continue
+      }
+      const sorted = sortGroupFiles(c.files)
+      const paidDocs = hasCheque(c) || has(c, "deposit_slip")
+      groups.push({
+        key: sorted.map((f) => f.id).join("|"),
         fileIds: sorted.map((f) => f.id),
-        developerName: group[0].developer_name,
-        reasons: reasons.slice(0, 6),
-        strongLinks: groupEdges.filter((e) => e.conn.strong).length,
-        categories,
-        latestDate: group.map((f) => f.batch_date || "").sort().at(-1) || null,
+        developerName: sorted[0].developer_name,
+        kind: has(c, "invoice") && paidDocs ? "matched" : has(c, "invoice") ? "no_payment" : "no_invoice",
+        confidence: c.confidence,
+        reasons: [...explainGroup(sorted), ...c.notes].slice(0, 8),
+        latestDate: sorted.map((f) => f.batch_date || "").sort().at(-1) || null,
       })
     }
   }
-  return suggestions.sort(
-    (x, y) =>
-      y.strongLinks - x.strongLinks ||
-      y.categories.length - x.categories.length ||
-      (y.latestDate || "").localeCompare(x.latestDate || "")
+
+  const kindRank: Record<AutoGroupKind, number> = { matched: 0, no_invoice: 1, no_payment: 2 }
+  groups.sort(
+    (a, b) =>
+      kindRank[a.kind] - kindRank[b.kind] ||
+      CONFIDENCE_RANK[b.confidence] - CONFIDENCE_RANK[a.confidence] ||
+      (b.latestDate || "").localeCompare(a.latestDate || "") ||
+      (a.developerName || "").localeCompare(b.developerName || "") ||
+      a.key.localeCompare(b.key)
   )
+  return { groups, unmatched: sortDeveloperFiles(unmatched).map((f) => f.id), needsAttention }
 }
 
 // ---------------------------------------------------------------------------
@@ -991,44 +1371,57 @@ export function buildGroupDraft(files: CollectorUploadFile[]): GroupDraft {
   const vouchers = byCategory(files, "check_voucher")
   const cheques = byCategory(files, "cheque")
   const deposits = byCategory(files, "deposit_slip")
-  const forms2307 = byCategory(files, "doc_2307")
   const chequeSources = [...cheques, ...vouchers, ...deposits]
+  const amounts = summarizeAmounts(files)
 
-  const invoiceNumbers = Array.from(
-    new Set(
-      [
-        ...invoices.map((f) => f.invoice_number || f.reference_number),
-        ...(invoices.length === 0 ? vouchers.map((f) => f.invoice_number) : []),
-      ].filter(Boolean) as string[]
-    )
-  )
+  const distinct = (values: Array<string | null | undefined>) => {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const v of values) {
+      const s = (v || "").trim()
+      const key = normalizeDocNumber(s) || s.toUpperCase()
+      if (!s || seen.has(key)) continue
+      seen.add(key)
+      out.push(s)
+    }
+    return out
+  }
+  const invoiceNumbers = distinct([
+    ...invoices.map((f) => f.invoice_number || f.reference_number),
+    ...(invoices.length === 0 ? vouchers.map((f) => f.invoice_number) : []),
+  ])
+  const photoNumbers = distinct(cheques.map((f) => f.check_number))
+  const chequeNumbers = photoNumbers.length > 0 ? photoNumbers : distinct(chequeSources.map((f) => f.check_number))
   const earliestDay = files.map((f) => f.batch_date || "").filter(Boolean).sort()[0] || ""
 
-  const commission =
-    invoices.length > 0
-      ? invoices.reduce((sum, f) => sum + (Number(f.gross_amount ?? f.amount) || 0), 0) || null
-      : firstValue(vouchers, (f) => f.gross_amount)
-  const chequeAmount =
-    firstValue(cheques, (f) => f.check_amount ?? f.amount) ??
-    firstValue(vouchers, (f) => f.check_amount ?? f.net_amount) ??
-    null
-  const withholding = firstValue(vouchers, (f) => f.withholding_tax) ?? firstValue(forms2307, (f) => f.withholding_tax ?? f.amount)
+  const commission = invoices.length > 0 ? amounts.invoiceTotal : amounts.voucherGross
+  const chequeAmount = amounts.paid
+  // EWT: as stated on the voucher / 2307, else worked out when the invoice less a standard rate equals the check
+  let withholding = amounts.knownEwt
+  let remarks = ""
+  if (withholding === null) {
+    const e = explainPayment(commission, chequeAmount ?? amounts.deposit, { tolerance: 0.06 + 0.02 * Math.max(1, amounts.invoiceCount) })
+    if (e && e.kind === "rate") {
+      withholding = e.ewt
+      remarks = `EWT worked out as invoice less ${chequeAmount !== null ? "check" : "deposit"} (${Math.round((e.rate || 0) * 100)}%${e.netOfVat ? " of the amount net of VAT" : ""})`
+    }
+  }
 
   return {
     invoice_number: invoiceNumbers.join(", "),
     invoice_date: firstValue(invoices, (f) => f.document_date) || firstValue(vouchers, (f) => f.document_date) || earliestDay,
     commission_amount: money(commission),
     voucher_number: firstValue(vouchers, (f) => f.voucher_number || f.reference_number) || "",
-    cheque_number: firstValue(chequeSources, (f) => f.check_number) || "",
+    cheque_number: chequeNumbers.join(", "),
     cheque_bank: firstValue(chequeSources, (f) => f.check_bank) || "",
     cheque_date: firstValue([...cheques, ...vouchers], (f) => f.check_date) || "",
     cheque_amount: money(chequeAmount),
     withholding_tax: money(withholding),
     deposit_bank: firstValue(deposits, (f) => f.deposit_bank) || "",
     deposit_reference_no: firstValue(deposits, (f) => f.deposit_reference) || "",
-    deposit_amount: money(depositTotal(deposits)),
+    deposit_amount: money(amounts.deposit),
     deposit_date: firstValue(deposits, (f) => f.deposit_date ?? f.document_date) || "",
-    remarks: "",
+    remarks,
   }
 }
 
