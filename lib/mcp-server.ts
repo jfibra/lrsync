@@ -68,6 +68,11 @@ export interface McpToolDefinition {
   accessLevel: McpAccessLevel
   /** Only for Admin / Super Admin: OAuth users with that role, or Admin Full Access keys */
   staffOnly?: boolean
+  /**
+   * Set only on tools that change data. Every other tool is reported to the client as read-only
+   * (readOnlyHint), so Claude does not ask for approval before each call.
+   */
+  changes?: "adds" | "edits" | "deletes"
   inputSchema: Record<string, any>
 }
 
@@ -621,6 +626,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     description:
       "[Admin Full Access] Update Voucher No., Cheque Status, Workflow Status, or Accounting Remarks on a Cheque Verification record.",
     accessLevel: "admin_full",
+    changes: "edits",
     inputSchema: {
       type: "object",
       required: ["id"],
@@ -641,6 +647,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     description:
       "[Admin Full Access] Update status and append a history remark on a Commission Report.",
     accessLevel: "admin_full",
+    changes: "edits",
     inputSchema: {
       type: "object",
       required: ["uuid", "status"],
@@ -659,6 +666,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "create_record",
     description: `[Admin Full Access] Insert a new record into an allowed table (${ALLOWED_MUTATION_TABLES.join(", ")}).`,
     accessLevel: "admin_full",
+    changes: "adds",
     inputSchema: {
       type: "object",
       required: ["table", "data"],
@@ -672,6 +680,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "update_record",
     description: `[Admin Full Access] Update fields on a single record by ID in an allowed table (${ALLOWED_MUTATION_TABLES.join(", ")}).`,
     accessLevel: "admin_full",
+    changes: "edits",
     inputSchema: {
       type: "object",
       required: ["table", "id", "patch"],
@@ -686,6 +695,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "soft_delete_record",
     description: `[Admin Full Access] Soft-delete a single record by ID (sets is_deleted=true) in an allowed table.`,
     accessLevel: "admin_full",
+    changes: "deletes",
     inputSchema: {
       type: "object",
       required: ["table", "id"],
@@ -714,10 +724,14 @@ function canUseTool(tool: McpToolDefinition, auth: McpAuthContext): boolean {
 }
 
 export function getToolsForAuth(auth: McpAuthContext) {
-  return MCP_TOOLS.filter((t) => canUseTool(t, auth)).map(({ name, description, inputSchema }) => ({
+  return MCP_TOOLS.filter((t) => canUseTool(t, auth)).map(({ name, description, inputSchema, changes }) => ({
     name,
     description,
     inputSchema,
+    // MCP tool annotations: clients ask for approval before tools that change data, not before read-only ones
+    annotations: changes
+      ? { readOnlyHint: false, destructiveHint: changes !== "adds", openWorldHint: false }
+      : { readOnlyHint: true, openWorldHint: false },
   }))
 }
 
