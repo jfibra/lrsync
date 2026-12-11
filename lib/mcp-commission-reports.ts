@@ -176,7 +176,7 @@ interface LineFilters {
 }
 
 /** Report lines, one per role per breakdown row (a row can pay an agent, a Team Leader and a Unit Manager). */
-async function loadReportLines(supabase: SupabaseAdmin, f: LineFilters) {
+export async function loadReportLines(supabase: SupabaseAdmin, f: LineFilters) {
   const columns: string = [
     "uuid, commission_report_uuid, commission_report_number, developer, client, comm, status, lrsalesid, sales_uuid, reservation_date, team_name, created_at",
     ...f.roles.flatMap((r) => [ROLE_COLUMNS[r].name, ROLE_COLUMNS[r].share, ROLE_COLUMNS[r].net]),
@@ -234,7 +234,7 @@ async function loadReportLines(supabase: SupabaseAdmin, f: LineFilters) {
 const VOUCHER_COLUMNS =
   "id, voucher_number, recipient_role, agent_name, developer_name, client_name, project_name, unit_number, slip_type, commission_status, amount_released, total_amount, withholding_tax, vat_amount, created_at, assigned_area, team_name"
 
-async function loadVouchers(supabase: SupabaseAdmin, apply: (q: any) => any = (q) => q) {
+export async function loadVouchers(supabase: SupabaseAdmin, apply: (q: any) => any = (q) => q) {
   return fetchAllRows((withCount) =>
     apply(
       supabase
@@ -534,7 +534,7 @@ async function voucherTotals(supabase: SupabaseAdmin, args: Record<string, any>,
   })
 }
 
-function voucherDuplicateGroups(vouchers: any[]) {
+export function voucherDuplicateGroups(vouchers: any[]) {
   const groups = new Map<string, any[]>()
   for (const v of vouchers) {
     const key = [

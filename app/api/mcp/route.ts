@@ -115,7 +115,7 @@ export async function POST(request: NextRequest) {
       const requestedVersion =
         typeof params?.protocolVersion === "string" ? params.protocolVersion : MCP_PROTOCOL_VERSION
       const usageNote =
-        " List tools return at most 100 rows (see total_matching); for any total or 'how much' question use get_totals, which adds up every matching record. Dates are YYYY-MM-DD and inclusive." +
+        " List tools return at most 100 rows (see total_matching); for any total, 'how much' or 'top' question (top developers by sales, top suppliers, expenses by category or requester) use get_totals, which adds up every matching record. For everything about one developer use get_developer_overview. Dates are YYYY-MM-DD and inclusive." +
         (isStaffAuth(auth)
           ? " For one agent's, Team Leader's or Unit Manager's commissions use get_agent_commissions; to follow one commission from report to release use track_commission; for commission work that is waiting use list_pending_commissions; for commission totals and rankings (top agents, per developer, per team, per month) use get_commission_totals; for duplicates and other commission data problems use check_commission_data."
           : "")

@@ -94,6 +94,24 @@ export function daysSince(value: unknown): number | null {
   return Math.max(0, Math.floor((Date.now() - ms) / 86_400_000))
 }
 
+export const COMPANY_SUFFIXES = new Set(["inc", "incorporated", "corp", "corporation", "co", "company", "ltd", "limited", "the"])
+
+/**
+ * Key for a company name: ignores case, accents, punctuation, spacing ("PRIMARYHOMES" = "Primary Homes")
+ * and suffixes like Inc. / Corp.
+ */
+export function companyKey(value: unknown): string {
+  return String(value ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(" ")
+    .filter((w) => w && !COMPANY_SUFFIXES.has(w))
+    .join("")
+}
+
 export function toCents(value: unknown): number {
   const n = Number(value)
   return Number.isFinite(n) ? Math.round(n * 100) : 0

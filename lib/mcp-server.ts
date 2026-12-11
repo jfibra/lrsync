@@ -5,6 +5,7 @@ import {
   LIMIT_PROP,
   applyDateRange,
   clampLimit,
+  companyKey,
   dateRangeProps,
   escapeLike,
   fetchAllRows,
@@ -24,6 +25,7 @@ import {
   COMMISSION_REPORT_TOOL_NAMES,
   executeCommissionReportTool,
 } from "@/lib/mcp-commission-reports"
+import { DEVELOPER_TOOLS, DEVELOPER_TOOL_NAMES, executeDeveloperTool } from "@/lib/mcp-developer-overview"
 
 export type McpAccessLevel = "read_only" | "admin_full"
 
@@ -194,6 +196,13 @@ interface DataModule {
   softDelete: boolean
   searchColumns: string[]
   categoryColumns: Partial<Record<CategoryKey, string>>
+  /**
+   * Extra get_totals groupings: company names are merged ignoring case, punctuation and "Inc."/"Corp.";
+   * person names ignoring case and spacing; categories are looked up in purchases_categories.
+   */
+  groups?: Record<string, { column: string; kind: "company" | "person" | "category" }>
+  /** The amount get_totals ranks groups by */
+  rankAmount: string
   /** Applied by get_totals only, so its totals match the stat tiles on the module's page. */
   totalsFilter?: (q: any) => any
   totalsNote?: string
@@ -216,6 +225,11 @@ const DATA_MODULES: Record<string, DataModule> = {
     softDelete: true,
     searchColumns: ["name", "tin", "invoice_number", "remarks"],
     categoryColumns: { tax_type: "tax_type" },
+    groups: {
+      developer: { column: "name", kind: "company" },
+      encoder: { column: "user_full_name", kind: "person" },
+    },
+    rankAmount: "gross_taxable",
   },
   purchases: {
     table: "purchases",
@@ -226,6 +240,12 @@ const DATA_MODULES: Record<string, DataModule> = {
     softDelete: true,
     searchColumns: ["name", "tin", "invoice_number", "remarks"],
     categoryColumns: { tax_type: "tax_type" },
+    groups: {
+      supplier: { column: "name", kind: "company" },
+      category: { column: "category_id", kind: "category" },
+      encoder: { column: "user_full_name", kind: "person" },
+    },
+    rankAmount: "gross_taxable",
   },
   expense_items: {
     table: "expense_requests",
@@ -236,6 +256,12 @@ const DATA_MODULES: Record<string, DataModule> = {
     softDelete: true,
     searchColumns: ["item_name", "name", "user_full_name"],
     categoryColumns: { tax_type: "tax_type", status: "status" },
+    groups: {
+      category: { column: "category_id", kind: "category" },
+      requester: { column: "user_full_name", kind: "person" },
+      supplier: { column: "name", kind: "company" },
+    },
+    rankAmount: "amount",
   },
   expense_vouchers: {
     table: "expense_request_invoices",
@@ -246,6 +272,11 @@ const DATA_MODULES: Record<string, DataModule> = {
     softDelete: true,
     searchColumns: ["invoice_number", "payee_name", "purpose", "requested_by_name"],
     categoryColumns: { status: "status" },
+    groups: {
+      requester: { column: "requested_by_name", kind: "person" },
+      payee: { column: "payee_name", kind: "company" },
+    },
+    rankAmount: "total",
   },
   commission_vouchers: {
     table: "commission_vouchers",
@@ -261,6 +292,11 @@ const DATA_MODULES: Record<string, DataModule> = {
     softDelete: true,
     searchColumns: ["voucher_number", "agent_name", "developer_name", "client_name"],
     categoryColumns: { slip_type: "slip_type" },
+    groups: {
+      developer: { column: "developer_name", kind: "company" },
+      recipient: { column: "agent_name", kind: "person" },
+    },
+    rankAmount: "total_amount",
     totalsFilter: (q) => q.eq("is_converted_from_report", false),
     totalsNote:
       "Vouchers converted from Commission Reports are left out, as in the Commission Vouchers page stats, so nothing is counted twice.",
@@ -274,6 +310,7 @@ const DATA_MODULES: Record<string, DataModule> = {
     softDelete: false,
     searchColumns: ["title", "remarks"],
     categoryColumns: {},
+    rankAmount: "total_net_comm",
   },
   cheque_verification: {
     table: "collector_transactions",
@@ -292,6 +329,10 @@ const DATA_MODULES: Record<string, DataModule> = {
     softDelete: true,
     searchColumns: ["developer_name", "voucher_number", "cheque_number", "deposit_reference_no"],
     categoryColumns: { status: "workflow_status" },
+    groups: {
+      developer: { column: "developer_name", kind: "company" },
+    },
+    rankAmount: "cheque_amount",
     totalsNote:
       "deposited_amount uses the same rule as the Deposited tile on the Cheque Verification page (deposit_amount, or cheque_amount when blank, for deposited / verified / converted_to_sale records). One deposit slip can cover several cheques and its full amount is often stored on each of them, so deposited_amount can be much higher than the money actually deposited. Treat cheque_amount as the reliable total and mention this caveat when reporting deposits.",
   },
@@ -310,6 +351,27 @@ function describeModulesForTotals(): string {
     .join("; ")
 }
 
+const GROUP_KEYS = [...new Set(Object.values(DATA_MODULES).flatMap((m) => Object.keys(m.groups || {})))]
+
+function describeGroups(): string {
+  return GROUP_KEYS.map(
+    (g) =>
+      `${g}: ${Object.entries(DATA_MODULES)
+        .filter(([, m]) => m.groups?.[g])
+        .map(([k]) => k)
+        .join(", ")}`
+  ).join("; ")
+}
+
+/** Group key for a person's name: ignores case, accents, punctuation and spacing */
+function personGroupKey(value: unknown): string {
+  return String(value ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "")
+}
+
 export const MCP_TOOLS: McpToolDefinition[] = [
   // ================= READ-ONLY TOOLS =================
   {
@@ -326,7 +388,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_totals",
     description:
-      "Add up peso amounts across ALL matching records, not just one page of rows. Use this for every 'how much' or 'total' question, e.g. total sales for November 2026, VAT vs non-VAT purchases this year, or cheque deposits per area. Filter by date range, area, tax type, status, slip type, or text, and optionally break the totals down by month, area, tax_type, status, or slip_type.",
+      "Add up peso amounts across ALL matching records, not just one page of rows. Use this for every 'how much', 'total' or 'top' question, e.g. total sales for November 2026, top 10 developers by sales this month, top suppliers or expense categories this year, who requested the most expenses, VAT vs non-VAT purchases, cheque deposits per area. Filter by date range, area, tax type, status, slip type, or text, and optionally break the totals down (ranked, largest first) by month, area, tax_type, status, slip_type, developer, supplier, payee, category, requester, encoder or recipient.",
     accessLevel: "read_only",
     inputSchema: {
       type: "object",
@@ -348,8 +410,12 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         search: { type: "string", description: "Same text search as the module's list tool" },
         group_by: {
           type: "string",
-          enum: ["none", "month", "area", "tax_type", "status", "slip_type"],
-          description: "Also break the totals down by this field. Default: none",
+          enum: ["none", "month", "area", "tax_type", "status", "slip_type", ...GROUP_KEYS],
+          description: `Also break the totals down by this field, largest first (month: in date order). Default: none. ${describeGroups()}`,
+        },
+        limit: {
+          type: "number",
+          description: "How many groups to list for developer, supplier, payee, category, requester, encoder or recipient (1-100, default 25). Totals always cover everything.",
         },
       },
     },
@@ -597,6 +663,9 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   // ================= AGENT COMMISSIONS (Admin / Super Admin, read-only) =================
   ...COMMISSION_TOOLS.map((t) => ({ ...t, accessLevel: "read_only" as const, staffOnly: true })),
   ...COMMISSION_REPORT_TOOLS.map((t) => ({ ...t, accessLevel: "read_only" as const, staffOnly: true })),
+
+  // ================= ONE DEVELOPER (everyone; commission sections only for Admin / Super Admin) =================
+  ...DEVELOPER_TOOLS.map((t) => ({ ...t, accessLevel: "read_only" as const })),
 ]
 
 function canUseTool(tool: McpToolDefinition, auth: McpAuthContext): boolean {
@@ -745,7 +814,8 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
   }
 
   const groupBy = String(args.group_by || "none").trim()
-  const allowedGroups = ["none", "month", "area", ...Object.keys(mod.categoryColumns)]
+  const extraGroup = mod.groups?.[groupBy]
+  const allowedGroups = ["none", "month", "area", ...Object.keys(mod.categoryColumns), ...Object.keys(mod.groups || {})]
   if (!allowedGroups.includes(groupBy)) {
     throw new Error(`group_by "${groupBy}" is not available for ${moduleName}. Use one of: ${allowedGroups.join(", ")}.`)
   }
@@ -762,6 +832,7 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
   const columns = new Set<string>(["id", mod.dateColumn, ...mod.amounts.flatMap((a) => a.columns)])
   if (groupBy === "area") columns.add(mod.areaColumn || "user_uuid")
   if (groupColumn) columns.add(groupColumn)
+  if (extraGroup) columns.add(extraGroup.column)
   const select = [...columns].join(", ")
 
   const { rows, total, truncated } = await fetchAllRows((withCount) => {
@@ -775,7 +846,24 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
   })
 
   const areaOf = groupBy === "area" && !mod.areaColumn ? areaByUserId(profiles) : null
+  const categoryNames = new Map<string, string>()
+  if (extraGroup?.kind === "category") {
+    const { data, error } = await supabase.from("purchases_categories").select("id, category")
+    if (error) throw error
+    for (const c of data || []) categoryNames.set(String(c.id), String(c.category ?? "").trim())
+  }
+  // Every spelling seen in each name group, to label the group and show what was merged
+  const spellings = new Map<string, Map<string, number>>()
   const groupKeyOf = (row: any): string => {
+    if (extraGroup) {
+      const raw = String(row[extraGroup.column] ?? "").replace(/\s+/g, " ").trim()
+      if (extraGroup.kind === "category") return raw ? categoryNames.get(raw) || "(unknown category)" : "(no category)"
+      const key = (extraGroup.kind === "company" ? companyKey(raw) : personGroupKey(raw)) || "(blank)"
+      const seen = spellings.get(key) || new Map<string, number>()
+      seen.set(raw || "(blank)", (seen.get(raw || "(blank)") || 0) + 1)
+      spellings.set(key, seen)
+      return key
+    }
     if (groupBy === "month") return monthOf(row[mod.dateColumn], mod.dateKind)
     if (groupBy === "area") {
       const area = mod.areaColumn ? row[mod.areaColumn] : areaOf?.get(row.user_uuid)
@@ -818,12 +906,28 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
     ...toPesos(overall),
   }
   if (groupBy !== "none") {
-    const entries = [...groups.entries()].map(([group, b]) => ({ group, ...toPesos(b) }))
-    entries.sort(
-      groupBy === "month" ? (a, b) => a.group.localeCompare(b.group) : (a, b) => b.record_count - a.record_count
-    )
+    const labelOf = (key: string) => {
+      const seen = spellings.get(key)
+      if (!seen) return { group: key }
+      const names = [...seen.entries()].sort((a, b) => b[1] - a[1])
+      return { group: names[0][0], ...(names.length > 1 ? { spellings_merged: names.slice(0, 5).map(([n]) => n) } : {}) }
+    }
+    const rankCents = (b: Bucket) => b.cents[mod.rankAmount] ?? 0
+    const entries = [...groups.entries()]
+      .sort(groupBy === "month" ? (a, b) => a[0].localeCompare(b[0]) : (a, b) => rankCents(b[1]) - rankCents(a[1]))
+      .map(([key, b], i) => ({ ...(groupBy === "month" ? {} : { rank: i + 1 }), ...labelOf(key), ...toPesos(b) }))
+    const limit = extraGroup ? clampLimit(args.limit, 25) : entries.length
     result.group_by = groupBy
-    result.groups = entries
+    if (groupBy !== "month") result.ranked_by = mod.rankAmount
+    result.groups_total = entries.length
+    if (entries.length > limit) result.showing = limit
+    result.groups = entries.slice(0, limit)
+    if (extraGroup && extraGroup.kind !== "category") {
+      result.grouping_note =
+        extraGroup.kind === "company"
+          ? "Names are merged ignoring case, punctuation, spacing and Inc./Corp.; spellings_merged shows what was combined. Different spellings beyond that (typos, branch names) stay separate."
+          : "Names are merged ignoring case and spacing; spellings_merged shows what was combined."
+    }
   }
   if (mod.totalsNote) result.note = mod.totalsNote
   if (truncated) {
@@ -894,6 +998,9 @@ export async function executeMcpTool(
     }
     if (COMMISSION_REPORT_TOOL_NAMES.has(toolName)) {
       return await executeCommissionReportTool(toolName, args, supabase)
+    }
+    if (DEVELOPER_TOOL_NAMES.has(toolName)) {
+      return await executeDeveloperTool(toolName, args, supabase, isStaffAuth(auth))
     }
 
     switch (toolName) {
