@@ -1,6 +1,24 @@
 import crypto from "crypto"
 import { getSupabaseAdmin } from "@/lib/smtp-mailer"
 import { verifyOAuthAccessToken } from "@/lib/mcp-oauth"
+import {
+  LIMIT_PROP,
+  applyDateRange,
+  clampLimit,
+  dateRangeProps,
+  escapeLike,
+  fetchAllRows,
+  monthOf,
+  readDateRange,
+  searchText,
+  textResult,
+  toCents,
+  type DateKind,
+  type DateRange,
+  type SupabaseAdmin,
+  type ToolResult,
+} from "@/lib/mcp-helpers"
+import { COMMISSION_TOOLS, COMMISSION_TOOL_NAMES, executeCommissionTool } from "@/lib/mcp-commissions"
 
 export type McpAccessLevel = "read_only" | "admin_full"
 
@@ -11,13 +29,25 @@ export interface McpAuthContext {
   source: "database" | "env" | "oauth"
   userEmail?: string
   userId?: string
+  /** LRSync role of an OAuth user (super_admin, admin, secretary, collector) */
+  role?: string
 }
 
 export interface McpToolDefinition {
   name: string
   description: string
   accessLevel: McpAccessLevel
+  /** Only for Admin / Super Admin: OAuth users with that role, or Admin Full Access keys */
+  staffOnly?: boolean
   inputSchema: Record<string, any>
+}
+
+const STAFF_ROLES = new Set(["admin", "super_admin"])
+
+/** Admin / Super Admin: an OAuth user with that role (even on a read-only connection) or an Admin Full Access key. */
+export function isStaffAuth(auth: McpAuthContext): boolean {
+  if (auth.source === "oauth") return STAFF_ROLES.has(String(auth.role || ""))
+  return auth.accessLevel === "admin_full"
 }
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -64,6 +94,7 @@ export async function authenticateMcpToken(rawToken: string | null): Promise<Mcp
       source: "oauth",
       userEmail: oauthPayload.email,
       userId: oauthPayload.userId,
+      role: oauthPayload.role,
     }
   }
 
@@ -136,7 +167,6 @@ const ALLOWED_MUTATION_TABLES = [
 
 // ================= DATA MODULES (shared by the list tools and get_totals) =================
 
-type DateKind = "date" | "timestamp"
 type CategoryKey = "tax_type" | "status" | "slip_type"
 
 interface AmountField {
@@ -262,15 +292,7 @@ const DATA_MODULES: Record<string, DataModule> = {
   },
 }
 
-const LIMIT_PROP = { type: "number", description: "Max rows to return (1-100, default 25)" }
 const AREA_PROP = { type: "string", description: "Assigned area, case-insensitive (e.g. Cebu, Davao)" }
-
-function dateRangeProps(field: string) {
-  return {
-    date_from: { type: "string", description: `Start date, inclusive (YYYY-MM-DD), on ${field}` },
-    date_to: { type: "string", description: `End date, inclusive (YYYY-MM-DD), on ${field}` },
-  }
-}
 
 function describeModulesForTotals(): string {
   return Object.entries(DATA_MODULES)
@@ -383,7 +405,11 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        status: { type: "string", description: "e.g. new, ongoing_verification, for_approval, approved, cancelled" },
+        status: {
+          type: "string",
+          enum: ["new", "ongoing verification", "for approval", "approved", "cancelled"],
+          description: "Report status (underscores are also accepted, e.g. for_approval)",
+        },
         report_number: { type: "string", description: "Partial or exact report number" },
         ...dateRangeProps("the created date (Philippine time)"),
         limit: LIMIT_PROP,
@@ -512,7 +538,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         uuid: { type: "string", description: "UUID of commission_report" },
         status: {
           type: "string",
-          enum: ["new", "ongoing_verification", "for_approval", "approved", "cancelled", "for_testing"],
+          enum: ["new", "ongoing verification", "for approval", "approved", "cancelled"],
+          description: "New status (underscores are also accepted, e.g. for_approval)",
         },
         remarks: { type: "string" },
       },
@@ -561,130 +588,43 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       },
     },
   },
+
+  // ================= AGENT COMMISSIONS (Admin / Super Admin, read-only) =================
+  ...COMMISSION_TOOLS.map((t) => ({ ...t, accessLevel: "read_only" as const, staffOnly: true })),
 ]
 
-export function getToolsForAccessLevel(accessLevel: McpAccessLevel) {
-  return MCP_TOOLS.filter(
-    (t) => accessLevel === "admin_full" || t.accessLevel === "read_only"
-  ).map(({ name, description, inputSchema }) => ({
+function canUseTool(tool: McpToolDefinition, auth: McpAuthContext): boolean {
+  if (tool.accessLevel === "admin_full" && auth.accessLevel !== "admin_full") return false
+  if (tool.staffOnly && !isStaffAuth(auth)) return false
+  return true
+}
+
+export function getToolsForAuth(auth: McpAuthContext) {
+  return MCP_TOOLS.filter((t) => canUseTool(t, auth)).map(({ name, description, inputSchema }) => ({
     name,
     description,
     inputSchema,
   }))
 }
 
-function clampLimit(val: unknown, fallback = 25): number {
-  const n = Number(val)
-  if (!Number.isFinite(n) || n < 1) return fallback
-  return Math.min(100, Math.floor(n))
+/** Commission report statuses are stored with spaces ("for approval"); accept "for_approval" too. */
+const REPORT_STATUSES = ["new", "ongoing verification", "for approval", "approved", "cancelled"]
+function toReportStatus(value: unknown): string {
+  const status = String(value ?? "").trim().toLowerCase().replace(/[_\s]+/g, " ")
+  if (!REPORT_STATUSES.includes(status)) {
+    throw new Error(`status must be one of: ${REPORT_STATUSES.join(", ")}.`)
+  }
+  return status
 }
 
 // ================= QUERY HELPERS (dates, areas, totals) =================
-
-type SupabaseAdmin = ReturnType<typeof getSupabaseAdmin>
-type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean }
-
-interface DateRange {
-  from: string | null
-  to: string | null
-}
 
 interface ProfileArea {
   auth_user_id: string | null
   assigned_area: string | null
 }
 
-const PH_UTC_OFFSET = "+08:00"
-const PH_UTC_OFFSET_MS = 8 * 60 * 60 * 1000
 const NO_MATCH_UUID = "00000000-0000-0000-0000-000000000000"
-const PAGE_SIZE = 1000
-const PARALLEL_PAGES = 5
-const TOTALS_MAX_ROWS = 100_000
-
-function textResult(payload: unknown): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] }
-}
-
-function searchText(value: unknown): string {
-  return value ? String(value).replace(/,/g, "").trim() : ""
-}
-
-function readDateArg(value: unknown, name: string): string | null {
-  const s = String(value ?? "").trim()
-  if (!s) return null
-  const parsed = new Date(`${s}T00:00:00Z`)
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== s) {
-    throw new Error(`${name} must be a real date in YYYY-MM-DD format (got "${s}").`)
-  }
-  return s
-}
-
-function readDateRange(args: Record<string, any>): DateRange {
-  const from = readDateArg(args.date_from, "date_from")
-  const to = readDateArg(args.date_to, "date_to")
-  if (from && to && from > to) throw new Error(`date_from (${from}) is after date_to (${to}).`)
-  return { from, to }
-}
-
-function addDays(dateStr: string, days: number): string {
-  const d = new Date(`${dateStr}T00:00:00Z`)
-  d.setUTCDate(d.getUTCDate() + days)
-  return d.toISOString().slice(0, 10)
-}
-
-function applyDateRange(q: any, column: string, kind: DateKind, range: DateRange) {
-  if (kind === "date") {
-    if (range.from) q = q.gte(column, range.from)
-    if (range.to) q = q.lte(column, range.to)
-    return q
-  }
-  if (range.from) q = q.gte(column, `${range.from}T00:00:00${PH_UTC_OFFSET}`)
-  if (range.to) q = q.lt(column, `${addDays(range.to, 1)}T00:00:00${PH_UTC_OFFSET}`)
-  return q
-}
-
-function monthOf(value: unknown, kind: DateKind): string {
-  if (!value) return "No date"
-  if (kind === "date") return String(value).slice(0, 7)
-  const ms = new Date(String(value)).getTime()
-  if (Number.isNaN(ms)) return "No date"
-  return new Date(ms + PH_UTC_OFFSET_MS).toISOString().slice(0, 7)
-}
-
-function toCents(value: unknown): number {
-  const n = Number(value)
-  return Number.isFinite(n) ? Math.round(n * 100) : 0
-}
-
-/**
- * Fetches every row a query matches, PAGE_SIZE at a time (the Supabase API caps rows per request).
- * `build` must return a fresh query with a stable order each time it is called.
- */
-async function fetchAllRows(
-  build: (withCount: boolean) => any,
-  maxRows = TOTALS_MAX_ROWS
-): Promise<{ rows: any[]; total: number; truncated: boolean }> {
-  const first = await build(true).range(0, PAGE_SIZE - 1)
-  if (first.error) throw first.error
-  const rows: any[] = [...(first.data || [])]
-  const total: number = typeof first.count === "number" ? first.count : rows.length
-  const target = Math.min(total, maxRows)
-  // If the API returns fewer rows per request than asked, step by what it actually returns.
-  const step = rows.length > 0 ? Math.min(rows.length, PAGE_SIZE) : PAGE_SIZE
-
-  const offsets: number[] = []
-  for (let off = rows.length; off < target; off += step) offsets.push(off)
-  for (let i = 0; i < offsets.length; i += PARALLEL_PAGES) {
-    const batch = await Promise.all(
-      offsets.slice(i, i + PARALLEL_PAGES).map((off) => build(false).range(off, Math.min(off + step, target) - 1))
-    )
-    for (const res of batch) {
-      if (res.error) throw res.error
-      rows.push(...(res.data || []))
-    }
-  }
-  return { rows, total, truncated: total > maxRows }
-}
 
 async function loadProfileAreas(supabase: SupabaseAdmin): Promise<ProfileArea[]> {
   const { rows } = await fetchAllRows((withCount) =>
@@ -745,10 +685,6 @@ async function emptyAreaHint(
   if (!area || (matched ?? 0) > 0) return undefined
   const areas = knownAreas(await loadProfileAreas(supabase))
   return `No records matched area "${area}". Areas assigned to users: ${areas.join(", ") || "none"}.`
-}
-
-function escapeLike(value: string): string {
-  return value.replace(/[\\%_]/g, (c) => `\\${c}`)
 }
 
 function applyModuleFilters(
@@ -925,6 +861,13 @@ export async function executeMcpTool(
     }
   }
 
+  if (toolDef.staffOnly && !isStaffAuth(auth)) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: `Forbidden: Tool "${toolName}" is only for Admin and Super Admin accounts.` }],
+    }
+  }
+
   if (toolDef.accessLevel === "admin_full" && auth.accessLevel !== "admin_full") {
     return {
       isError: true,
@@ -940,6 +883,10 @@ export async function executeMcpTool(
   const supabase = getSupabaseAdmin()
 
   try {
+    if (COMMISSION_TOOL_NAMES.has(toolName)) {
+      return await executeCommissionTool(toolName, args, supabase)
+    }
+
     switch (toolName) {
       case "get_dashboard_summary": {
         const [
@@ -1049,8 +996,22 @@ export async function executeMcpTool(
           .order("created_at", { ascending: false })
           .limit(clampLimit(args.limit))
         q = applyDateRange(q, "created_at", "timestamp", readDateRange(args))
-        if (args.status) q = q.eq("status", args.status)
-        if (args.report_number) q = q.ilike("report_number", `%${String(args.report_number).trim()}%`)
+        if (args.status) q = q.eq("status", toReportStatus(args.status))
+        const reportDigits = String(args.report_number ?? "").replace(/\D/g, "")
+        if (reportDigits.length >= 13) {
+          q = q.eq("report_number", reportDigits)
+        } else if (reportDigits) {
+          // report_number is numeric, so a partial number is matched here instead of with ilike
+          const { rows } = await fetchAllRows((withCount) =>
+            supabase
+              .from("commission_report")
+              .select("uuid, report_number", withCount ? { count: "exact" } : undefined)
+              .is("deleted_at", null)
+              .order("uuid", { ascending: true })
+          )
+          const uuids = rows.filter((r) => String(r.report_number).includes(reportDigits)).map((r) => r.uuid)
+          q = q.in("uuid", uuids.length ? uuids.slice(0, 500) : [NO_MATCH_UUID])
+        }
         const { data, error, count } = await q
         if (error) throw error
         return listResult("reports", data, count)
@@ -1185,8 +1146,8 @@ export async function executeMcpTool(
 
       case "update_commission_report_status": {
         const uuid = String(args.uuid || "").trim()
-        const status = String(args.status || "").trim()
-        if (!uuid || !status) throw new Error("uuid and status are required")
+        if (!uuid || !args.status) throw new Error("uuid and status are required")
+        const status = toReportStatus(args.status)
 
         const { data: existing } = await supabase
           .from("commission_report")
@@ -1197,7 +1158,7 @@ export async function executeMcpTool(
         const nextHistory = [
           ...(Array.isArray(existing?.history) ? existing.history : []),
           {
-            action: "status_updated",
+            action: "status_update",
             status,
             remarks: String(args.remarks || "").trim(),
             user_id: auth.keyId || "mcp",

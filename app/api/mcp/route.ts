@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server"
 import {
   authenticateMcpToken,
   executeMcpTool,
-  getToolsForAccessLevel,
+  getToolsForAuth,
+  isStaffAuth,
   MCP_PROTOCOL_VERSION,
   MCP_SERVER_INFO,
 } from "@/lib/mcp-server"
@@ -58,7 +59,7 @@ export async function GET(request: NextRequest) {
       endpoint: "/api/mcp",
       authenticated: Boolean(auth),
       accessLevel: auth?.accessLevel || null,
-      toolCount: auth ? getToolsForAccessLevel(auth.accessLevel).length : null,
+      toolCount: auth ? getToolsForAuth(auth).length : null,
       authHeaders: ["Authorization: Bearer <YOUR_MCP_KEY>", "x-api-key: <YOUR_MCP_KEY>"],
     },
     { status: 200, headers: CORS_HEADERS }
@@ -114,7 +115,10 @@ export async function POST(request: NextRequest) {
       const requestedVersion =
         typeof params?.protocolVersion === "string" ? params.protocolVersion : MCP_PROTOCOL_VERSION
       const usageNote =
-        " List tools return at most 100 rows (see total_matching); for any total or 'how much' question use get_totals, which adds up every matching record. Dates are YYYY-MM-DD and inclusive."
+        " List tools return at most 100 rows (see total_matching); for any total or 'how much' question use get_totals, which adds up every matching record. Dates are YYYY-MM-DD and inclusive." +
+        (isStaffAuth(auth)
+          ? " For one agent's, Team Leader's or Unit Manager's commissions use get_agent_commissions; to follow one commission from report to release use track_commission; for commission work that is waiting use list_pending_commissions."
+          : "")
       return jsonRpcResult(id, {
         protocolVersion: requestedVersion,
         capabilities: {
@@ -135,7 +139,7 @@ export async function POST(request: NextRequest) {
 
     if (method === "tools/list") {
       return jsonRpcResult(id, {
-        tools: getToolsForAccessLevel(auth.accessLevel),
+        tools: getToolsForAuth(auth),
       })
     }
 
@@ -189,7 +193,7 @@ export async function POST(request: NextRequest) {
                     "taxpayer_listings",
                     "notifications",
                   ],
-                  availableTools: getToolsForAccessLevel(auth.accessLevel).map((t) => t.name),
+                  availableTools: getToolsForAuth(auth).map((t) => t.name),
                 },
                 null,
                 2
