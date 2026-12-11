@@ -33,6 +33,15 @@ import {
   type CommissionToolDefinition,
 } from "@/lib/mcp-commissions"
 import { loadReportLines, loadVouchers, voucherDuplicateGroups } from "@/lib/mcp-commission-reports"
+import {
+  SALES_ACTUAL_NOTE,
+  SALES_CHECKS_NOTE,
+  SALES_CHECK_COLUMNS,
+  SalesCheckTally,
+  findInvoiceRepeats,
+  invoiceKey,
+  loadInvoiceContext,
+} from "@/lib/mcp-sales-checks"
 
 /**
  * One developer across LRSync: payments recorded in Sales, cheques in Cheque Verification and, for Admin /
@@ -44,7 +53,7 @@ export const DEVELOPER_TOOLS: CommissionToolDefinition[] = [
   {
     name: "get_developer_overview",
     description:
-      "Everything about one developer across LRSync: payments recorded in Sales (BIR ledger) with totals by month, cheques collected and where they are in Cheque Verification, and (Admin / Super Admin only) the commission computed in Commission Reports with the top agents and likely duplicates, and commission vouchers by release stage. Use for 'give me everything about Cebu Landmasters', 'how is Primeworld doing this year', 'what do we have from 8990 Housing'. Lists the spellings of the developer name that were included. Answer with the names included, then each section, then the attention items.",
+      "Everything about one developer across LRSync: payments recorded in Sales (BIR ledger) with totals by month and checks for invoice numbers entered twice and amount typos, cheques collected and where they are in Cheque Verification, and (Admin / Super Admin only) the commission computed in Commission Reports with the top agents and likely duplicates, and commission vouchers by release stage. Use for 'give me everything about Cebu Landmasters', 'how is Primeworld doing this year', 'what do we have from 8990 Housing'. Lists the spellings of the developer name that were included. Answer with the names included, then each section, then the attention items.",
     inputSchema: {
       type: "object",
       required: ["developer"],
@@ -128,7 +137,7 @@ async function salesSection(supabase: SupabaseAdmin, words: string[], range: Dat
     let q: any = supabase
       .from("sales")
       .select(
-        "id, name, tax_month, invoice_number, gross_taxable, total_actual_amount, tax_type, date_deposited, user_full_name, created_at",
+        [...SALES_CHECK_COLUMNS, "tax_type", "date_deposited", "user_full_name"].join(", "),
         withCount ? { count: "exact" } : undefined
       )
       .eq("is_deleted", false)
@@ -139,6 +148,15 @@ async function salesSection(supabase: SupabaseAdmin, words: string[], range: Dat
   const sales = rows.filter((r) => devMatches(r.name, words))
   for (const r of sales) names.add("sales", r.name)
 
+  // Copies of the same invoice outside the date range are looked up so they can be flagged too
+  const narrowed = Boolean(range.from || range.to)
+  const context = narrowed
+    ? (await loadInvoiceContext(supabase, sales, (q) => ilikeWords(q, "name", dbWords(words)))).filter((r) => devMatches(r.name, words))
+    : []
+  const repeats = findInvoiceRepeats(sales, context)
+  const checks = new SalesCheckTally()
+  const monthChecks = new Map<string, SalesCheckTally>()
+
   const months = new Map<string, { records: number; gross: number; actual: number }>()
   const taxTypes = new Map<string, { records: number; gross: number }>()
   let gross = 0
@@ -148,6 +166,11 @@ async function salesSection(supabase: SupabaseAdmin, words: string[], range: Dat
     gross += toCents(r.gross_taxable)
     actual += toCents(r.total_actual_amount)
     const month = String(r.tax_month || "").slice(0, 7) || "unknown"
+    const repeat = repeats.get(String(r.id))
+    checks.add(r, repeat)
+    const mc = monthChecks.get(month) || new SalesCheckTally()
+    mc.add(r, repeat)
+    monthChecks.set(month, mc)
     const m = months.get(month) || { records: 0, gross: 0, actual: 0 }
     m.records++
     m.gross += toCents(r.gross_taxable)
@@ -158,7 +181,7 @@ async function salesSection(supabase: SupabaseAdmin, words: string[], range: Dat
     t.records++
     t.gross += toCents(r.gross_taxable)
     taxTypes.set(tt, t)
-    if (!String(r.invoice_number ?? "").replace(/0/g, "").trim()) noInvoice++
+    if (!invoiceKey(r.invoice_number)) noInvoice++
   }
   const byMonth = [...months.entries()].sort((a, b) => a[0].localeCompare(b[0]))
   const latest = [...sales]
@@ -171,12 +194,23 @@ async function salesSection(supabase: SupabaseAdmin, words: string[], range: Dat
       gross_taxable: pesos(gross),
       total_actual_amount: pesos(actual),
       by_tax_type: Object.fromEntries([...taxTypes].map(([k, v]) => [k, { records: v.records, gross_taxable: pesos(v.gross) }])),
-      by_month: byMonth.slice(-18).map(([month, m]) => ({
-        month,
-        records: m.records,
-        gross_taxable: pesos(m.gross),
-        total_actual_amount: pesos(m.actual),
-      })),
+      by_month: byMonth.slice(-18).map(([month, m]) => {
+        const mc = monthChecks.get(month)
+        const typos = mc?.typoSplit()
+        return {
+          month,
+          records: m.records,
+          gross_taxable: pesos(m.gross),
+          total_actual_amount: pesos(m.actual),
+          ...(mc?.repeatRecords
+            ? { invoice_entered_again: { records: mc.repeatRecords, gross_taxable: pesos(mc.repeatCents) }, gross_taxable_without_them: pesos(m.gross - mc.repeatCents) }
+            : {}),
+          ...(typos?.grossAbove.length
+            ? { gross_far_above_actual: { invoices: typos.grossAbove, gross_bigger_by: pesos(typos.grossAboveByCents) } }
+            : {}),
+          ...(typos?.actualAbove.length ? { actual_far_above_gross_invoices: typos.actualAbove } : {}),
+        }
+      }),
       ...(byMonth.length > 18 ? { months_note: `Showing the last 18 of ${byMonth.length} months.` } : {}),
       latest: latest.map((r) => ({
         tax_month: r.tax_month,
@@ -188,7 +222,9 @@ async function salesSection(supabase: SupabaseAdmin, words: string[], range: Dat
         encoded_by: clean(r.user_full_name),
       })),
       records_without_invoice_number: noInvoice,
+      ...(checks.hasFlags || checks.noActualRecords ? { data_checks: checks.summary({ examples: 8, full: true }) } : {}),
     },
+    checks,
     truncated,
   }
 }
@@ -392,6 +428,8 @@ async function getDeveloperOverview(supabase: SupabaseAdmin, args: Record<string
       `The search matched ${matched.length} different developer names (see names_included); the totals include all of them. If some are a different company, search a fuller name.`
     )
   }
+  // Sales flags first: they change the headline total
+  attention.push(...sales.checks.attention())
   if (commission && commission.problems.dupLines > 0) {
     attention.push(
       `${plural(commission.problems.dupLines, "commission report line")} (${peso(commission.problems.dupCents)} net) ${commission.problems.dupLines === 1 ? "looks" : "look"} like the same commission entered more than once; the commission net without them is shown.`
@@ -427,11 +465,13 @@ async function getDeveloperOverview(supabase: SupabaseAdmin, args: Record<string
     ...(commission ? { commission_reports: commission.section } : {}),
     ...(vouchers ? { commission_vouchers: vouchers.section } : {}),
     notes: [
+      ...(sales.checks.hasFlags ? [SALES_CHECKS_NOTE.replace("data_checks", "sales.data_checks")] : []),
+      SALES_ACTUAL_NOTE,
       "Sales are dated by tax month; cheques by invoice date; commission lines by report date; vouchers by voucher date.",
       "Cheque amounts are used rather than deposit amounts: one deposit slip often covers several cheques and its full amount is stored on each.",
     ],
     suggested_layout:
-      "1) Which developer names were included. 2) Sales: total, then a table by month. 3) Cheques: by status, and the ones not yet deposited. 4) Commission (if shown): total, net without duplicates, top people. 5) Vouchers by release stage. 6) The attention items.",
+      "1) Which developer names were included. 2) Sales: total as recorded (and, if sales.data_checks has flags, what it would be without the repeated invoices), then a table by month. 3) Cheques: by status, and the ones not yet deposited. 4) Commission (if shown): total, net without duplicates, top people. 5) Vouchers by release stage. 6) The attention items.",
   })
 }
 

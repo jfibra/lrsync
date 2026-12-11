@@ -26,6 +26,15 @@ import {
   executeCommissionReportTool,
 } from "@/lib/mcp-commission-reports"
 import { DEVELOPER_TOOLS, DEVELOPER_TOOL_NAMES, executeDeveloperTool } from "@/lib/mcp-developer-overview"
+import {
+  SALES_ACTUAL_NOTE,
+  SALES_CHECKS_NOTE,
+  SALES_CHECK_COLUMNS,
+  SalesCheckTally,
+  findInvoiceRepeats,
+  loadInvoiceContext,
+  type InvoiceRepeat,
+} from "@/lib/mcp-sales-checks"
 
 export type McpAccessLevel = "read_only" | "admin_full"
 
@@ -203,6 +212,8 @@ interface DataModule {
   groups?: Record<string, { column: string; kind: "company" | "person" | "category" }>
   /** The amount get_totals ranks groups by */
   rankAmount: string
+  /** get_totals also flags invoice numbers entered twice and gross/actual typos (Sales only) */
+  salesChecks?: boolean
   /** Applied by get_totals only, so its totals match the stat tiles on the module's page. */
   totalsFilter?: (q: any) => any
   totalsNote?: string
@@ -230,6 +241,8 @@ const DATA_MODULES: Record<string, DataModule> = {
       encoder: { column: "user_full_name", kind: "person" },
     },
     rankAmount: "gross_taxable",
+    salesChecks: true,
+    totalsNote: SALES_ACTUAL_NOTE,
   },
   purchases: {
     table: "purchases",
@@ -388,7 +401,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_totals",
     description:
-      "Add up peso amounts across ALL matching records, not just one page of rows. Use this for every 'how much', 'total' or 'top' question, e.g. total sales for November 2026, top 10 developers by sales this month, top suppliers or expense categories this year, who requested the most expenses, VAT vs non-VAT purchases, cheque deposits per area. Filter by date range, area, tax type, status, slip type, or text, and optionally break the totals down (ranked, largest first) by month, area, tax_type, status, slip_type, developer, supplier, payee, category, requester, encoder or recipient.",
+      "Add up peso amounts across ALL matching records, not just one page of rows. Use this for every 'how much', 'total' or 'top' question (Sales totals also flag invoice numbers entered twice and likely amount typos), e.g. total sales for November 2026, top 10 developers by sales this month, top suppliers or expense categories this year, who requested the most expenses, VAT vs non-VAT purchases, cheque deposits per area. Filter by date range, area, tax type, status, slip type, or text, and optionally break the totals down (ranked, largest first) by month, area, tax_type, status, slip_type, developer, supplier, payee, category, requester, encoder or recipient.",
     accessLevel: "read_only",
     inputSchema: {
       type: "object",
@@ -833,6 +846,7 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
   if (groupBy === "area") columns.add(mod.areaColumn || "user_uuid")
   if (groupColumn) columns.add(groupColumn)
   if (extraGroup) columns.add(extraGroup.column)
+  if (mod.salesChecks) for (const c of SALES_CHECK_COLUMNS) columns.add(c)
   const select = [...columns].join(", ")
 
   const { rows, total, truncated } = await fetchAllRows((withCount) => {
@@ -844,6 +858,14 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
     if (mod.totalsFilter) q = mod.totalsFilter(q)
     return q
   })
+
+  // Flags only; the totals below stay as recorded. A filter can leave the first copy of an invoice
+  // outside the rows, so then the other copies are looked up by invoice number.
+  let repeats = new Map<string, InvoiceRepeat>()
+  if (mod.salesChecks) {
+    const narrowed = ["date_from", "date_to", "area", "tax_type", "search"].some((k) => String(args[k] ?? "").trim())
+    repeats = findInvoiceRepeats(rows, narrowed ? await loadInvoiceContext(supabase, rows) : [])
+  }
 
   const areaOf = groupBy === "area" && !mod.areaColumn ? areaByUserId(profiles) : null
   const categoryNames = new Map<string, string>()
@@ -873,10 +895,11 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
   }
 
   // Sums are kept in centavos (integers) so adding thousands of amounts doesn't drift.
-  type Bucket = { record_count: number; cents: Record<string, number> }
+  type Bucket = { record_count: number; cents: Record<string, number>; checks?: SalesCheckTally }
   const newBucket = (): Bucket => ({
     record_count: 0,
     cents: Object.fromEntries(mod.amounts.map((a) => [a.name, 0])),
+    ...(mod.salesChecks ? { checks: new SalesCheckTally() } : {}),
   })
   const overall = newBucket()
   const groups = new Map<string, Bucket>()
@@ -887,14 +910,17 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
       if (!groups.has(key)) groups.set(key, newBucket())
       buckets.push(groups.get(key)!)
     }
+    const repeat = repeats.get(String(row.id))
     for (const b of buckets) {
       b.record_count++
       for (const a of mod.amounts) b.cents[a.name] += toCents(a.value(row))
+      b.checks?.add(row, repeat)
     }
   }
-  const toPesos = (b: Bucket) => ({
+  const toPesos = (b: Bucket, examples = 2) => ({
     record_count: b.record_count,
     totals: Object.fromEntries(Object.entries(b.cents).map(([k, c]) => [k, c / 100])),
+    ...(b.checks?.hasFlags ? { data_checks: b.checks.summary({ examples }) } : {}),
   })
 
   const filterKeys = ["date_from", "date_to", "area", "tax_type", "status", "slip_type", "search"]
@@ -903,8 +929,9 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
     currency: "PHP",
     date_field: mod.dateKind === "timestamp" ? `${mod.dateColumn} (Philippine time)` : mod.dateColumn,
     filters: Object.fromEntries(filterKeys.filter((k) => String(args[k] ?? "").trim()).map((k) => [k, args[k]])),
-    ...toPesos(overall),
+    ...toPesos(overall, 5),
   }
+  if (overall.checks?.hasFlags) result.data_checks_note = SALES_CHECKS_NOTE
   if (groupBy !== "none") {
     const labelOf = (key: string) => {
       const seen = spellings.get(key)
