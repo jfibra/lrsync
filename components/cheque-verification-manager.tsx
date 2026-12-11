@@ -9,6 +9,7 @@ import type { CollectorTransaction, CollectorWorkflowStatus } from "@/types/coll
 import { CollectorReviewEditModal } from "@/components/collector-review-edit-modal"
 import { ConvertCollectorToSaleModal } from "@/components/convert-collector-to-sale-modal"
 import { SmartBatchUploadModal } from "@/components/smart-batch-upload-modal"
+import { CollectorUploadsSorter, useCollectorUploadsPendingCount } from "@/components/collector-uploads-sorter"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -64,6 +65,7 @@ import {
   FileSpreadsheet,
   FileWarning,
   Filter,
+  Inbox,
   LayoutList,
   Loader2,
   RefreshCw,
@@ -77,7 +79,7 @@ interface ChequeVerificationManagerProps {
   role: "super_admin" | "admin" | "secretary"
 }
 
-type ViewMode = "daily" | "queue"
+type ViewMode = "daily" | "queue" | "uploads"
 
 type FilterTab =
   | "deposited"
@@ -327,7 +329,10 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
   const router = useRouter()
   const pathname = usePathname()
 
-  const [viewMode, setViewMode] = useState<ViewMode>("daily")
+  const [viewMode, setViewMode] = useState<ViewMode>(() =>
+    searchParams.get("view") === "uploads" ? "uploads" : "daily"
+  )
+  const [uploadsRefreshKey, setUploadsRefreshKey] = useState(0)
   const [selectedDay, setSelectedDay] = useState<string>(todayIso())
   const [dateMode, setDateMode] = useState<DailyDateMode>("day")
   const [rangeFrom, setRangeFrom] = useState<string>(() => getRangePreset("this_month").from)
@@ -381,6 +386,7 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
   const [isDeletingTx, setIsDeletingTx] = useState(false)
 
   const isSuperAdmin = role === "super_admin"
+  const collectorUploads = useCollectorUploadsPendingCount(role, profile?.assigned_area)
   const roleSlug = role.replace("_", "-")
   const canManageVoucherNo = role === "super_admin" || role === "admin"
 
@@ -491,6 +497,11 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
   const fetchSeqRef = useRef(0)
   const fetchTransactions = useCallback(async () => {
     const seq = ++fetchSeqRef.current
+    if (viewMode === "uploads") {
+      // Collector Uploads has its own list; the records table is not shown
+      setLoading(false)
+      return
+    }
     setLoading(true)
     try {
       const buildQuery = () => {
@@ -975,6 +986,26 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
               <LayoutList className="h-4 w-4 mr-1.5" />
               Action Queues
             </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={viewMode === "uploads" ? "default" : "ghost"}
+              onClick={() => setViewMode("uploads")}
+              className={viewMode === "uploads" ? "bg-[#001f3f] text-white" : "text-slate-700"}
+              title="Files from the Collector app, pending for grouping"
+            >
+              <Inbox className="h-4 w-4 mr-1.5" />
+              Collector Uploads
+              {collectorUploads.ready !== false && (collectorUploads.count || 0) > 0 && (
+                <span
+                  className={`ml-1.5 rounded-full px-1.5 text-[10px] font-bold leading-4 ${
+                    viewMode === "uploads" ? "bg-white text-[#001f3f]" : "bg-indigo-600 text-white"
+                  }`}
+                >
+                  {collectorUploads.count}
+                </span>
+              )}
+            </Button>
           </div>
 
           <Button
@@ -986,7 +1017,17 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
             Smart AI Upload
           </Button>
 
-          <Button onClick={refreshAll} variant="outline" disabled={loading}>
+          <Button
+            onClick={() => {
+              refreshAll()
+              if (viewMode === "uploads") {
+                setUploadsRefreshKey((k) => k + 1)
+                collectorUploads.reload()
+              }
+            }}
+            variant="outline"
+            disabled={loading}
+          >
             <RefreshCw className={`h-4 w-4 mr-2 ${loading ? "animate-spin" : ""}`} />
             Refresh
           </Button>
@@ -1250,7 +1291,21 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
         </Card>
       )}
 
+      {/* COLLECTOR UPLOADS: collector files pending for grouping (replaces the records table) */}
+      {viewMode === "uploads" && (
+        <CollectorUploadsSorter
+          role={role}
+          refreshKey={uploadsRefreshKey}
+          onOpenRecord={(tx) => setSelectedTx(tx)}
+          onRecordsChanged={() => {
+            refreshAll()
+            collectorUploads.reload()
+          }}
+        />
+      )}
+
       {/* MAIN FILTERS + CONTENT CARD */}
+      {viewMode !== "uploads" && (
       <Card>
         <CardHeader className="space-y-3 pb-4">
           {viewMode === "queue" && (
@@ -1734,6 +1789,7 @@ export function ChequeVerificationManager({ role }: ChequeVerificationManagerPro
           )}
         </CardContent>
       </Card>
+      )}
 
       {/* Full Accounting Review, Edit & Attachment Manager Modal */}
       <CollectorReviewEditModal
