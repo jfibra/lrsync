@@ -9,6 +9,7 @@ import {
   readDateRange,
   textResult,
   toCents,
+  type DateRange,
   type SupabaseAdmin,
   type ToolResult,
 } from "@/lib/mcp-helpers"
@@ -80,7 +81,7 @@ export const COMMISSION_TOOLS: CommissionToolDefinition[] = [
   {
     name: "get_agent_commissions",
     description:
-      "[Admin / Super Admin] Everything about one person's commissions: the commission lines computed for them in Commission Reports (as agent, Team Leader or Unit Manager: gross commission, share, VAT, EWT, net pay, report status) and the vouchers (slips) issued to them with each voucher's release stage. Includes totals by report status and by release stage. Use for 'how much commission does X have', 'what has been released to X', 'what is still pending for X'. Bank account numbers are never returned.",
+      "[Admin / Super Admin] Everything about one person's commissions: the commission lines computed for them in Commission Reports (as agent, Team Leader or Unit Manager: gross commission, share, VAT, EWT, net pay, report status) and the vouchers (slips) issued to them with each voucher's release stage. Includes totals by report status and by release stage, a breakdown of where it came from (by developer, client and month), likely duplicate lines, and other spellings of the name. Use for 'how much commission does X have', 'where did X's commission come from', 'what has been released to X', 'what is still pending for X'. Answer with the totals, then every item in attention, then the by_developer and by_client tables. Bank account numbers are never returned.",
     inputSchema: {
       type: "object",
       required: ["name"],
@@ -460,7 +461,7 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
   }
 
   // Report lines: one per role the person holds on each row
-  const lines: Array<{ sortKey: string; line: ReturnType<typeof reportLine>; netCents: number; shareCents: number; row: any; role: Role }> = []
+  const lines: LineEntry[] = []
   for (const row of rows) {
     const report = reportByUuid.get(row.commission_report_uuid) || null
     if (report?.deleted_at) continue
@@ -486,6 +487,11 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
   }
   lines.sort((a, b) => b.sortKey.localeCompare(a.sortKey))
 
+  // Sales records behind the lines: a line whose Sales record was deleted is probably a leftover
+  const saleRows = await loadByIds(supabase, "sales", "id", lines.map((l) => l.row.sales_uuid), "id, is_deleted")
+  const deletedSales = new Set(saleRows.filter((s) => s.is_deleted).map((s) => String(s.id)))
+  const repeats = findRepeatedLines(lines, deletedSales)
+
   const byReportStatus: Record<string, { lines: number; share: number; net_pay: number }> = {}
   let totalNet = 0
   let totalShare = 0
@@ -504,19 +510,42 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
     v.net_pay = pesos(v.net_pay)
   }
 
+  // Where the report-line commission came from
+  const byDeveloper = new Map<string, Source>()
+  const byClient = new Map<string, Source>()
+  const byMonth = new Map<string, Source>()
+  for (const l of lines) {
+    const dup = repeats.likely.has(l)
+    const developer = clean(l.row.developer) || "(no developer)"
+    const client = clean(l.row.client) || "(no client)"
+    addToSource(byDeveloper, normName(developer), developer, l, dup)
+    addToSource(byClient, `${normName(client)}|${normName(developer)}`, client, l, dup, developer)
+    addToSource(byMonth, String(l.line.report_date || "").slice(0, 7) || "unknown", String(l.line.report_date || "").slice(0, 7) || "unknown", l, dup)
+  }
+  const developers = [...byDeveloper.values()].sort((a, b) => b.netCents - a.netCents)
+  const clients = [...byClient.values()].sort((a, b) => b.netCents - a.netCents)
+
   // Vouchers, with their release stage
   vouchers.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
   const byStage: Record<string, { vouchers: number; amount_released: number; net_pay: number }> = {}
+  const voucherDevelopers = new Map<string, { developer: string; vouchers: number; net: number; released: number }>()
   let vNet = 0
   let vReleased = 0
   for (const v of vouchers) {
-    const stage = STAGE_LABEL[stageOf(releaseOf(v, index))]
+    const stageKey = stageOf(releaseOf(v, index))
+    const stage = STAGE_LABEL[stageKey]
     byStage[stage] = byStage[stage] || { vouchers: 0, amount_released: 0, net_pay: 0 }
     byStage[stage].vouchers++
     byStage[stage].amount_released += toCents(v.amount_released)
     byStage[stage].net_pay += toCents(v.total_amount)
     vNet += toCents(v.total_amount)
     vReleased += toCents(v.amount_released)
+    const devName = clean(v.developer_name) || "(no developer)"
+    const dev = voucherDevelopers.get(normName(devName)) || { developer: devName, vouchers: 0, net: 0, released: 0 }
+    dev.vouchers++
+    dev.net += toCents(v.total_amount)
+    if (stageKey === "released") dev.released += toCents(v.total_amount)
+    voucherDevelopers.set(normName(devName), dev)
     const p = person(v.agent_name)
     p.roles.add(ROLE_LABEL[v.recipient_role || "agent"] || v.recipient_role)
     p.vouchers++
@@ -527,62 +556,161 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
   }
 
   const matched = [...people.values()].map((p) => ({ name: p.name, as: [...p.roles], report_lines: p.report_lines, vouchers: p.vouchers }))
-  const repeats = findRepeatedLines(lines)
-  const otherNames = await sameSurnameNames(supabase, words, roles, role, people)
+  const otherNames = await sameSurnameNames(supabase, words, roles, role, people, { range, devWords, clientWords })
+
+  // Things the answer must mention, most important first
+  const attention: string[] = []
+  if (matched.length === 0) attention.push(`No commission lines or vouchers matched "${args.name}". Try fewer words or another spelling.`)
+  if (matched.length > 1) {
+    attention.push(`${matched.length} different names matched "${args.name}" (see people_matched). The totals include all of them; search the full name to get one person.`)
+  }
+  if (otherNames.length > 0) {
+    const list = otherNames
+      .slice(0, 5)
+      .map((o) => `${o.name} (${[o.report_lines ? `${plural(o.report_lines, "report line")}, ${peso(o.report_net_cents)} net` : "", o.vouchers ? `${plural(o.vouchers, "voucher")}, ${peso(o.voucher_net_cents)} net` : ""].filter(Boolean).join("; ")})`)
+      .join(", ")
+    attention.push(
+      `Same surname under other names, NOT included in these totals: ${list}. Some may be this person under a nickname or misspelling. Tell the user, and confirm with accounting before adding them together.`
+    )
+  }
+  if (repeats.likely.size > 0) {
+    attention.push(
+      `${plural(repeats.likely.size, "report line")} (${peso(repeats.likelyCents)} net) ${repeats.likely.size === 1 ? "looks" : "look"} like the same commission entered more than once: same sale and amount on the same Sales record, on a Sales record that was later deleted, or with no Sales record. Without them the net is ${peso(totalNet - repeats.likelyCents)}.`
+    )
+  }
+  if (repeats.separateLines > 0) {
+    attention.push(
+      `${plural(repeats.separateLines, "more report line")} (${peso(repeats.separateCents)} net) ${repeats.separateLines === 1 ? "repeats" : "repeat"} the same amount on different active Sales records. They may be separate payments of the same size; check before approving.`
+    )
+  }
+  if (noAmount > 0) {
+    attention.push(
+      `${noAmount} of ${plural(lines.length, "report line")} ${noAmount === 1 ? "has" : "have"} no share or net pay computed (the rate was not filled in), so the totals leave them out.`
+    )
+  }
+  if (breakdown.truncated || voucherRes.truncated) {
+    attention.push("Too many matches to add up completely. Search a fuller name or add a date range.")
+  }
+
   const result: Record<string, any> = {
     search: Object.fromEntries(
       ["name", "role", "developer", "client", "date_from", "date_to"].filter((k) => String(args[k] ?? "").trim()).map((k) => [k, args[k]])
     ),
     currency: "PHP",
+    ...(attention.length ? { attention } : {}),
     people_matched: matched,
+    summary: {
+      report_lines: lines.length,
+      share_before_vat_ewt: pesos(totalShare),
+      net_pay: pesos(totalNet),
+      net_pay_without_likely_duplicates: pesos(totalNet - repeats.likelyCents),
+      vouchers: vouchers.length,
+      voucher_net_pay: pesos(vNet),
+    },
+    breakdown: {
+      by_developer: developers.slice(0, 30).map((s) => sourceOut(s)),
+      developers_total: developers.length,
+      by_client: clients.slice(0, limit).map((s) => sourceOut(s)),
+      clients_total: clients.length,
+      by_report_month: [...byMonth.values()].sort((a, b) => a.label.localeCompare(b.label)).map((s) => sourceOut(s)),
+    },
+    report_lines: {
+      total: lines.length,
+      share: pesos(totalShare),
+      net_pay: pesos(totalNet),
+      lines_without_amount: noAmount,
+      by_report_status: byReportStatus,
+      showing: Math.min(limit, lines.length),
+      lines: lines.slice(0, limit).map((l) => l.line),
+    },
+    vouchers: {
+      total: vouchers.length,
+      amount_released: pesos(vReleased),
+      net_pay: pesos(vNet),
+      by_stage: byStage,
+      by_developer: [...voucherDevelopers.values()]
+        .sort((a, b) => b.net - a.net)
+        .map((d) => ({ developer: d.developer, vouchers: d.vouchers, net_pay: pesos(d.net), released_net_pay: pesos(d.released) })),
+      showing: Math.min(limit, vouchers.length),
+      list: vouchers.slice(0, limit).map((v) => voucherOut(v, index)),
+    },
   }
-  if (matched.length > 1) {
-    result.attention = `${matched.length} different people matched "${args.name}". The totals below include all of them; search the full name to get one person.`
-  }
-  if (matched.length === 0) {
-    result.attention = `No commission lines or vouchers matched "${args.name}". Try fewer words or another spelling.`
-  }
-  result.report_lines = {
-    total: lines.length,
-    share: pesos(totalShare),
-    net_pay: pesos(totalNet),
-    lines_without_amount: noAmount,
-    by_report_status: byReportStatus,
-    showing: Math.min(limit, lines.length),
-    lines: lines.slice(0, limit).map((l) => l.line),
-  }
-  result.vouchers = {
-    total: vouchers.length,
-    amount_released: pesos(vReleased),
-    net_pay: pesos(vNet),
-    by_stage: byStage,
-    showing: Math.min(limit, vouchers.length),
-    list: vouchers.slice(0, limit).map((v) => voucherOut(v, index)),
-  }
-  if (repeats.extra_lines > 0) {
-    result.possible_repeats = repeats
-  }
+  if (repeats.likely.size > 0 || repeats.separateLines > 0) result.possible_repeats = repeats.summary
   if (otherNames.length > 0) {
-    result.other_names_with_same_surname = otherNames
-    result.other_names_note =
-      "These names share the surname but did not match the search, so they are NOT in the totals above. Some may be the same person under a nickname or misspelling (e.g. Andy for Alejandro). Search them separately and confirm with accounting before adding them together."
+    result.other_names_with_same_surname = otherNames.map(({ report_net_cents, voucher_net_cents, ...o }) => ({
+      ...o,
+      report_net_pay: pesos(report_net_cents),
+      voucher_net_pay: pesos(voucher_net_cents),
+    }))
   }
-  if (noAmount > 0) {
-    result.amounts_note = `${noAmount} of ${lines.length} report lines have no share or net pay computed yet (the rate was not filled in), so the report-line totals leave them out. Gross commission is still shown on each line.`
-  }
-  if (breakdown.truncated || voucherRes.truncated) {
-    result.warning = "Too many matches to add up completely. Search a fuller name or add a date range."
-  }
+  result.suggested_layout =
+    "1) Net total and where it stands (report status, vouchers and release stage). 2) Every attention item, in plain words. 3) A table by developer: developer, lines, clients, net pay, likely duplicates. 4) A table of the top clients: client, developer, lines, net pay, last report. 5) Vouchers by stage, if any."
   result.note = linkNote(firstVoucher)
   return textResult(result)
 }
 
+type LineEntry = { sortKey: string; line: ReturnType<typeof reportLine>; netCents: number; shareCents: number; row: any; role: Role }
+
+interface Source {
+  label: string
+  developer?: string
+  lines: number
+  reports: Set<string>
+  clients: Set<string>
+  shareCents: number
+  netCents: number
+  dupLines: number
+  dupCents: number
+  last: string
+}
+
+function addToSource(map: Map<string, Source>, key: string, label: string, l: LineEntry, dup: boolean, developer?: string) {
+  const s = map.get(key) || { label, developer, lines: 0, reports: new Set(), clients: new Set(), shareCents: 0, netCents: 0, dupLines: 0, dupCents: 0, last: "" }
+  s.lines++
+  s.reports.add(l.line.report_number)
+  s.clients.add(normName(l.row.client))
+  s.shareCents += l.shareCents
+  s.netCents += l.netCents
+  if (dup) {
+    s.dupLines++
+    s.dupCents += l.netCents
+  }
+  const date = String(l.line.report_date || "")
+  if (date > s.last) s.last = date
+  map.set(key, s)
+}
+
+function sourceOut(s: Source) {
+  return {
+    name: s.label,
+    ...(s.developer ? { developer: s.developer } : { clients: s.clients.size }),
+    lines: s.lines,
+    reports: s.reports.size,
+    share: pesos(s.shareCents),
+    net_pay: pesos(s.netCents),
+    likely_duplicate_lines: s.dupLines,
+    likely_duplicate_net_pay: pesos(s.dupCents),
+    net_pay_without_likely_duplicates: pesos(s.netCents - s.dupCents),
+    last_report: s.last || null,
+  }
+}
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? "" : "s"}`
+}
+
+function peso(cents: number): string {
+  return `₱${(cents / 100).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
 /**
- * Report lines for the same sale, role and amount that appear more than once (often reports generated twice,
- * minutes apart). Some may be separate payments of the same size, so they are flagged, not removed.
+ * Report lines for the same sale, role and amount that appear more than once (often a report generated twice,
+ * minutes apart). One copy is kept per active Sales record; the other copies (same Sales record, a deleted
+ * Sales record, or no Sales record) are "likely duplicates". Copies on different active Sales records may be
+ * separate payments of the same size. Nothing is removed; this only flags.
  */
-function findRepeatedLines(lines: Array<{ line: any; netCents: number; row: any; role: Role }>) {
-  const groups = new Map<string, typeof lines>()
+function findRepeatedLines(lines: LineEntry[], deletedSales: Set<string>) {
+  const groups = new Map<string, LineEntry[]>()
   for (const l of lines) {
     const sale = l.row.lrsalesid ? `lr:${l.row.lrsalesid}` : `c:${normName(l.row.client)}|${normName(l.row.developer)}`
     const key = `${l.role}|${sale}|${toCents(l.row.comm)}|${l.netCents}`
@@ -590,76 +718,137 @@ function findRepeatedLines(lines: Array<{ line: any; netCents: number; row: any;
     list.push(l)
     groups.set(key, list)
   }
-  let extraLines = 0
-  let extraCents = 0
-  const found: Array<Record<string, any> & { extra_cents: number }> = []
+  const liveRecord = (l: LineEntry): string | null => {
+    const id = l.row.sales_uuid ? String(l.row.sales_uuid) : null
+    return id && !deletedSales.has(id) ? id : null
+  }
+  const salesRecordState = (l: LineEntry) => (!l.row.sales_uuid ? "none" : deletedSales.has(String(l.row.sales_uuid)) ? "deleted" : "active")
+
+  const likely = new Set<LineEntry>()
+  let likelyCents = 0
+  let separateLines = 0
+  let separateCents = 0
+  const found: Array<Record<string, any> & { sort: number }> = []
   for (const list of groups.values()) {
     if (list.length < 2) continue
+    // keep the oldest copy on each active Sales record (or the oldest copy if none is active)
+    const ordered = [...list].sort((a, b) => Number(!liveRecord(a)) - Number(!liveRecord(b)) || a.sortKey.localeCompare(b.sortKey))
+    const kept: LineEntry[] = []
+    const keptRecords = new Set<string>()
+    for (const l of ordered) {
+      const rec = liveRecord(l)
+      if (rec && !keptRecords.has(rec)) {
+        kept.push(l)
+        keptRecords.add(rec)
+      }
+    }
+    if (kept.length === 0) kept.push(ordered[0])
+    const extras = list.filter((l) => !kept.includes(l))
+    const each = list[0].netCents
+    for (const l of extras) likely.add(l)
+    likelyCents += extras.length * each
+    separateLines += kept.length - 1
+    separateCents += (kept.length - 1) * each
     const first = list[0]
-    const salesRecords = new Set(list.map((l) => l.row.sales_uuid).filter(Boolean))
-    extraLines += list.length - 1
-    extraCents += (list.length - 1) * first.netCents
     found.push({
       client: clean(first.row.client),
       developer: clean(first.row.developer),
       role: ROLE_LABEL[first.role],
       lr_sale_id: first.row.lrsalesid || null,
-      gross_commission: num(first.row.comm),
       net_pay_each: first.line.net_pay,
       copies: list.length,
-      sales_records: salesRecords.size,
-      reports: list
-        .map((l) => ({ report_number: l.line.report_number, date: l.line.report_date, status: l.line.report_status }))
-        .sort((a, b) => String(a.date).localeCompare(String(b.date))),
-      extra_cents: (list.length - 1) * first.netCents,
+      likely_extra_copies: extras.length,
+      verdict:
+        kept.length === 1
+          ? "likely the same commission entered more than once"
+          : extras.length
+            ? "partly repeated; copies on different active Sales records may be separate payments"
+            : "same amount on different active Sales records; may be separate payments",
+      reports: [...list]
+        .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+        .map((l) => ({ report_number: l.line.report_number, date: l.line.report_date, status: l.line.report_status, sales_record: salesRecordState(l) })),
+      sort: (list.length - 1) * each,
     })
   }
-  found.sort((a, b) => b.extra_cents - a.extra_cents)
+  found.sort((a, b) => b.sort - a.sort)
   return {
-    extra_lines: extraLines,
-    extra_net_pay: pesos(extraCents),
-    meaning:
-      "The same sale, role, gross commission and net pay appear in more than one report line. extra_net_pay is what the totals would drop by if only one copy of each is real. Copies tied to the same Sales record (sales_records: 1) are most likely the same payment entered twice; copies on different Sales records may be separate payments of the same size. Check before approving.",
-    groups: found.slice(0, 15).map(({ extra_cents, ...g }) => g),
+    likely,
+    likelyCents,
+    separateLines,
+    separateCents,
+    summary: {
+      likely_duplicates: { lines: likely.size, net_pay: pesos(likelyCents) },
+      maybe_separate_payments: { lines: separateLines, net_pay: pesos(separateCents) },
+      meaning:
+        "Groups of report lines with the same sale, role, gross commission and net pay. One copy per active Sales record is counted as real; the other copies (same Sales record, a deleted Sales record, or no Sales record) are likely duplicates. Copies on different active Sales records may be separate payments of the same size. sales_record on each report: active, deleted or none.",
+      groups: found.slice(0, 15).map(({ sort, ...g }) => g),
+    },
   }
 }
 
-/** Other names with the searched surname, e.g. "Andy Manalac" when searching "Alejandro Manalac". */
+/** Other names with the searched surname, e.g. "Andy Manalac" when searching "Alejandro Manalac", with the same filters. */
 async function sameSurnameNames(
   supabase: SupabaseAdmin,
   words: string[],
   roles: Role[],
   role: string,
-  matched: Map<string, unknown>
-): Promise<Array<{ name: string; report_lines: number; vouchers: number }>> {
+  matched: Map<string, unknown>,
+  filters: { range: DateRange; devWords: string[]; clientWords: string[] }
+): Promise<Array<{ name: string; report_lines: number; report_net_cents: number; vouchers: number; voucher_net_cents: number }>> {
   const surname = words[words.length - 1]
   if (words.length < 2 || !surname || surname.length < 4) return []
-  const nameCols = roles.map((r) => ROLE_COLUMNS[r].name)
-  const [lineRes, voucherRes] = await Promise.all([
-    supabase
-      .from("commission_agent_breakdown")
-      .select(nameCols.join(", "))
-      .is("deleted_at", null)
-      .or(nameCols.map((c) => `${c}.ilike.%${surname}%`).join(","))
-      .limit(3000),
-    (() => {
-      let q: any = supabase.from("commission_vouchers").select("agent_name").eq("is_deleted", false).ilike("agent_name", `%${surname}%`)
+  const cols = roles.map((r) => ROLE_COLUMNS[r])
+  const lineColumns: string = ["uuid", "commission_report_uuid", ...cols.flatMap((c) => [c.name, c.net])].join(", ")
+  const [lineRes, voucherRes, deletedReports] = await Promise.all([
+    fetchAllRows((withCount) => {
+      let q: any = supabase
+        .from("commission_agent_breakdown")
+        .select(lineColumns, withCount ? { count: "exact" } : undefined)
+        .is("deleted_at", null)
+        .or(cols.map((c) => `${c.name}.ilike.%${surname}%`).join(","))
+        .order("uuid", { ascending: true })
+      q = applyDateRange(q, "created_at", "timestamp", filters.range)
+      q = ilikeWords(q, "developer", filters.devWords)
+      q = ilikeWords(q, "client", filters.clientWords)
+      return q
+    }, 10_000),
+    fetchAllRows((withCount) => {
+      let q: any = supabase
+        .from("commission_vouchers")
+        .select("id, agent_name, total_amount", withCount ? { count: "exact" } : undefined)
+        .eq("is_deleted", false)
+        .ilike("agent_name", `%${surname}%`)
+        .order("id", { ascending: true })
       if (role !== "any") q = q.eq("recipient_role", role)
-      return q.limit(3000)
-    })(),
+      q = applyDateRange(q, "created_at", "timestamp", filters.range)
+      q = ilikeWords(q, "developer_name", filters.devWords)
+      q = ilikeWords(q, "client_name", filters.clientWords)
+      return q
+    }, 10_000),
+    supabase.from("commission_report").select("uuid").not("deleted_at", "is", null).limit(5000),
   ])
-  if (lineRes.error) throw lineRes.error
-  if (voucherRes.error) throw voucherRes.error
-  const others = new Map<string, { name: string; report_lines: number; vouchers: number }>()
-  const note = (value: unknown, field: "report_lines" | "vouchers") => {
+  if (deletedReports.error) throw deletedReports.error
+  const goneReports = new Set((deletedReports.data || []).map((r: any) => r.uuid))
+  const others = new Map<string, { name: string; report_lines: number; report_net_cents: number; vouchers: number; voucher_net_cents: number }>()
+  const note = (value: unknown, cents: number, kind: "line" | "voucher") => {
     if (!personKey(value).includes(surname) || nameMatches(value, words)) return
     const key = personKey(value)
     if (matched.has(key)) return
-    if (!others.has(key)) others.set(key, { name: clean(value) || "", report_lines: 0, vouchers: 0 })
-    others.get(key)![field]++
+    if (!others.has(key)) others.set(key, { name: clean(value) || "", report_lines: 0, report_net_cents: 0, vouchers: 0, voucher_net_cents: 0 })
+    const o = others.get(key)!
+    if (kind === "line") {
+      o.report_lines++
+      o.report_net_cents += cents
+    } else {
+      o.vouchers++
+      o.voucher_net_cents += cents
+    }
   }
-  for (const row of (lineRes.data || []) as any[]) for (const c of nameCols) note(row[c], "report_lines")
-  for (const v of (voucherRes.data || []) as any[]) note(v.agent_name, "vouchers")
+  for (const row of lineRes.rows) {
+    if (goneReports.has(row.commission_report_uuid)) continue
+    for (const c of cols) note(row[c.name], toCents(row[c.net]), "line")
+  }
+  for (const v of voucherRes.rows) note(v.agent_name, toCents(v.total_amount), "voucher")
   return [...others.values()].sort((a, b) => b.report_lines + b.vouchers - (a.report_lines + a.vouchers)).slice(0, 10)
 }
 
@@ -754,7 +943,7 @@ async function trackCommission(supabase: SupabaseAdmin, args: Record<string, any
           .limit(200)
       : Promise.resolve({ data: [] as any[] }),
     loadByIds(supabase, "commission_report", "uuid", lines.map((l) => l.commission_report_uuid), "uuid, report_number, status, created_at, updated_at, deleted_at, history"),
-    loadByIds(supabase, "sales", "id", lines.map((l) => l.sales_uuid), "id, invoice_number, tax_month, pickup_date, date_deposited, total_actual_amount"),
+    loadByIds(supabase, "sales", "id", lines.map((l) => l.sales_uuid), "id, invoice_number, tax_month, pickup_date, date_deposited, total_actual_amount, is_deleted"),
   ])
   if ((byClient as any).error) throw (byClient as any).error
   const candidateVouchers = new Map<string, any>()
@@ -813,12 +1002,23 @@ async function trackCommission(supabase: SupabaseAdmin, args: Record<string, any
       steps: {
         developer_payment: sale
           ? {
-              state: sale.date_deposited ? "deposited" : "recorded",
+              state: sale.is_deleted
+                ? "Sales record was deleted, so this report line is probably a leftover"
+                : sale.date_deposited
+                  ? "deposited"
+                  : "recorded",
               invoice_number: sale.invoice_number,
               tax_month: sale.tax_month,
               deposited: sale.date_deposited || null,
             }
-          : { state: row.is_unencoded_sale ? "unencoded sale (not linked to an LR App sale)" : "no Sales record linked", invoice_number: row.invoice_number || null },
+          : {
+              state: row.is_unencoded_sale
+                ? "unencoded sale (not linked to an LR App sale)"
+                : row.sales_uuid
+                  ? "linked Sales record not found"
+                  : "no Sales record linked",
+              invoice_number: row.invoice_number || null,
+            },
         commission_report: {
           report_number: String(row.commission_report_number ?? report?.report_number ?? ""),
           status: reportStatus,
