@@ -2,16 +2,65 @@ import { companyKey, fetchAllRows, toCents, type SupabaseAdmin } from "@/lib/mcp
 import { peso, pesos, phDate, plural } from "@/lib/mcp-commissions"
 
 /**
- * Checks on Sales (BIR ledger) records that change totals but are easy to miss:
- *  - the same developer and invoice number entered more than once;
+ * Checks on Sales (BIR ledger) and Purchases records that change totals but are easy to miss:
+ *  - the same developer (Sales) or supplier (Purchases) and invoice number entered more than once;
  *  - gross taxable and actual amount far apart in the way a typo makes them (an extra digit, the decimal
  *    point left out, mistyped or moved), or gross far above actual.
  * An actual amount far ABOVE gross with no typo pattern is not flagged: one payment's full amount is often
  * stored on each of several records. They only flag records for accounting to confirm. Totals are never
- * changed, so they still match the Sales page.
+ * changed, so they still match the Sales and Purchases pages.
  */
 
-export const SALES_CHECK_COLUMNS = ["id", "name", "tax_month", "invoice_number", "gross_taxable", "total_actual_amount", "created_at"]
+export const INVOICE_CHECK_COLUMNS = ["id", "name", "tax_month", "invoice_number", "gross_taxable", "total_actual_amount", "created_at"]
+
+/** What differs between the Sales and the Purchases checks */
+export interface Ledger {
+  table: "sales" | "purchases"
+  /** One record, as in "3 Sales records" */
+  record: string
+  /** Who issued the invoice */
+  party: string
+  /** The page whose totals these match */
+  page: string
+  /** Where the flags sit in the answer, for "see …" */
+  checksPath: string
+  /**
+   * Invoice numbers shorter than this (leading zeros dropped) are not matched: receipts from small shops and
+   * individuals often carry "1", "001" or "0002" whatever the purchase, so those would match unrelated receipts.
+   */
+  minInvoiceChars: number
+  /** Said of a copy entered again with the same amount */
+  againWhy: string
+  /** Said of a copy with a different amount */
+  differentWhy: string
+  /** What to check when the amounts differ */
+  differentCheck: string
+}
+
+export const SALES_LEDGER: Ledger = {
+  table: "sales",
+  record: "Sales record",
+  party: "developer",
+  page: "Sales page",
+  checksPath: "sales.data_checks",
+  minInvoiceChars: 1,
+  againWhy: "Probably entered twice; accounting should confirm.",
+  differentWhy: "two invoices sharing a number, or a typo.",
+  differentCheck: "separate invoices or a typo",
+}
+
+export const PURCHASES_LEDGER: Ledger = {
+  table: "purchases",
+  record: "Purchase record",
+  party: "supplier",
+  page: "Purchases page",
+  checksPath: "data_checks",
+  minInvoiceChars: 2,
+  againWhy:
+    "Probably entered twice, unless the receipt really lists the same amount more than once (items entered one by one); accounting should confirm against the receipt.",
+  differentWhy: "two receipts sharing a number, one receipt entered item by item, or a typo.",
+  differentCheck: "separate receipts, items of one receipt entered separately, or a typo",
+}
 
 /** Two copies within ₱1 of each other count as the same amount */
 const SAME_AMOUNT_CENTS = 100
@@ -20,17 +69,37 @@ const MIN_GAP_CENTS = 1_000_000
 /** Without a typo pattern, gross must be this many times the actual amount */
 const FAR_APART_RATIO = 5
 
-export const SALES_CHECKS_NOTE =
-  "data_checks are flags for accounting to confirm, not corrections: the totals above are as recorded and match the Sales page. Report the recorded total first, then each flag with its amount (e.g. 'gross is ₱X; ₱Y of it is invoices entered again, which accounting should confirm'). Never say for certain that a record is a duplicate or a typo."
+export function invoiceChecksNote(ledger: Ledger): string {
+  return `data_checks are flags for accounting to confirm, not corrections: the totals above are as recorded and match the ${ledger.page}. Report the recorded total first, then each flag with its amount (e.g. 'gross is ₱X; ₱Y of it is invoices entered again, which accounting should confirm'). Never say for certain that a record is a duplicate or a typo.`
+}
+
+export const SALES_CHECKS_NOTE = invoiceChecksNote(SALES_LEDGER)
 
 export const SALES_ACTUAL_NOTE =
   "Use gross_taxable for Sales totals. total_actual_amount does not add up reliably: one payment's full amount is often stored on each of several records it covers, and some actual amounts have typos."
 
-/** Invoice number for matching: no spaces, upper case, leading zeros dropped. null when there is no real number (blank, 00, N/A). */
-export function invoiceKey(value: unknown): string | null {
+export const PURCHASES_AMOUNTS_NOTE =
+  "gross_taxable is the amount the Purchases page totals; use it for totals and rankings. The two amounts are not filled in the same way by every encoder: on most records they are equal, but on some total_actual_amount is gross_taxable ÷ 1.12 (gross includes VAT), on others gross_taxable × 1.12 (gross is without VAT), and some areas enter a grossed-up gross (e.g. actual × 1.12 ÷ 1.02, or × 1.05). So gross_taxable adds amounts with and without VAT together, total_actual_amount is not 'what was paid', and the gap between the two totals is not VAT or savings. Mention this when comparing areas or the two totals."
+
+export const PURCHASES_LIST_CHECKS_NOTE =
+  "A row's data_checks are flags for accounting to confirm, not corrections. same_invoice_number_on: other records with the same supplier and invoice number, whatever their tax month (a possible duplicate when same_amount is true, otherwise separate receipts sharing a number, items of one receipt, or a typo). possible_amount_typo: gross and actual far apart the way a typo makes them; which one is wrong needs the receipt. Never say for certain that a record is a duplicate or a typo."
+
+/**
+ * Invoice number for matching: no spaces, upper case, leading zeros dropped. null when there is no real
+ * number (blank, 00, N/A) or it is shorter than minChars.
+ */
+export function invoiceKey(value: unknown, minChars = 1): string | null {
   const s = String(value ?? "").toUpperCase().replace(/\s+/g, "")
   if (!/[1-9]/.test(s)) return null
-  return s.replace(/^0+/, "")
+  const key = s.replace(/^0+/, "")
+  return key.length >= minChars ? key : null
+}
+
+/** Same party (developer or supplier) and invoice number: the records that should be one invoice */
+function copyKey(row: any, ledger: Ledger): string | null {
+  const inv = invoiceKey(row.invoice_number, ledger.minInvoiceChars)
+  const party = companyKey(row.name)
+  return inv && party ? `${party}|${inv}` : null
 }
 
 export interface InvoiceRepeat {
@@ -53,29 +122,32 @@ function entryOrder(a: any, b: any): number {
   )
 }
 
-/**
- * Records in `rows` whose developer + invoice number appears on another record. `context` holds the other
- * records with the same invoice numbers outside `rows` (e.g. outside the date range).
- */
-export function findInvoiceRepeats(rows: any[], context: any[] = []): Map<string, InvoiceRepeat> {
-  const inScope = new Set(rows.map((r) => String(r.id)))
+/** rows and context together, one entry per record, grouped by party + invoice number */
+function copyGroups(rows: any[], context: any[], ledger: Ledger): Map<string, any[]> {
   const seen = new Set<string>()
   const groups = new Map<string, any[]>()
   for (const r of [...rows, ...context]) {
     const id = String(r.id)
     if (seen.has(id)) continue
     seen.add(id)
-    const inv = invoiceKey(r.invoice_number)
-    const dev = companyKey(r.name)
-    if (!inv || !dev) continue
-    const key = `${dev}|${inv}`
+    const key = copyKey(r, ledger)
+    if (!key) continue
     const group = groups.get(key)
     if (group) group.push(r)
     else groups.set(key, [r])
   }
+  return groups
+}
+
+/**
+ * Records in `rows` whose party + invoice number appears on another record. `context` holds the other
+ * records with the same invoice numbers outside `rows` (e.g. outside the date range).
+ */
+export function findInvoiceRepeats(rows: any[], context: any[] = [], ledger: Ledger = SALES_LEDGER): Map<string, InvoiceRepeat> {
+  const inScope = new Set(rows.map((r) => String(r.id)))
   const out = new Map<string, InvoiceRepeat>()
   const isIn = (r: any) => inScope.has(String(r.id))
-  for (const group of groups.values()) {
+  for (const group of copyGroups(rows, context, ledger).values()) {
     if (group.length < 2) continue
     group.sort(entryOrder)
     group.forEach((row, i) => {
@@ -93,37 +165,71 @@ export function findInvoiceRepeats(rows: any[], context: any[] = []): Map<string
   return out
 }
 
-/** Other Sales records carrying the same invoice numbers as `rows`, whatever their date. `narrow` can limit the search (e.g. to one developer). */
-export async function loadInvoiceContext(supabase: SupabaseAdmin, rows: any[], narrow?: (q: any) => any): Promise<any[]> {
-  const values = new Set<string>()
+/** Other records carrying the same invoice numbers as `rows`, whatever their date. `narrow` can limit the search (e.g. to one developer). */
+export async function loadInvoiceContext(
+  supabase: SupabaseAdmin,
+  rows: any[],
+  narrow?: (q: any) => any,
+  ledger: Ledger = SALES_LEDGER
+): Promise<any[]> {
+  const keys = new Set<string>()
   for (const r of rows) {
-    const key = invoiceKey(r.invoice_number)
-    if (!key) continue
-    values.add(String(r.invoice_number))
-    values.add(String(r.invoice_number).trim())
-    values.add(key)
+    const key = invoiceKey(r.invoice_number, ledger.minInvoiceChars)
+    if (key) keys.add(key)
   }
-  const list = [...values]
-  const chunks: string[][] = []
-  for (let i = 0; i < list.length; i += 150) chunks.push(list.slice(i, i + 150))
+  if (!keys.size) return []
+  const sameKey = (r: any) => keys.has(invoiceKey(r.invoice_number, ledger.minInvoiceChars) ?? "")
+  const read = (filter?: (q: any) => any) =>
+    fetchAllRows((withCount) => {
+      let q: any = supabase
+        .from(ledger.table)
+        .select(INVOICE_CHECK_COLUMNS.join(", "), withCount ? { count: "exact" } : undefined)
+        .eq("is_deleted", false)
+      if (filter) q = filter(q)
+      q = q.order("id", { ascending: true })
+      return narrow ? narrow(q) : q
+    })
+
+  // Many numbers: one read of the table is quicker than many look-ups (each scans the table)
+  if (keys.size > CONTEXT_LOOKUP_MAX) return (await read()).rows.filter(sameKey)
+
+  // Few numbers: look them up however they were typed: more or fewer leading zeros ("0075777" next to
+  // "00075777"), spaces, upper or lower case. The pattern matches exactly the records invoiceKey gives the same key.
+  const results = await Promise.all(
+    inChunks([...keys], 50).map((chunk) => {
+      const pattern = `^[\\s0]*(${chunk.map(spacedPattern).join("|")})\\s*$`
+      return read((q) => q.filter("invoice_number", "imatch", pattern))
+    })
+  )
   const found = new Map<string, any>()
-  for (let i = 0; i < chunks.length; i += 4) {
-    const results = await Promise.all(
-      chunks.slice(i, i + 4).map((chunk) =>
-        fetchAllRows((withCount) => {
-          const q: any = supabase
-            .from("sales")
-            .select(SALES_CHECK_COLUMNS.join(", "), withCount ? { count: "exact" } : undefined)
-            .eq("is_deleted", false)
-            .in("invoice_number", chunk)
-            .order("id", { ascending: true })
-          return narrow ? narrow(q) : q
-        })
-      )
-    )
-    for (const res of results) for (const r of res.rows) found.set(String(r.id), r)
-  }
+  for (const res of results) for (const r of res.rows) if (sameKey(r)) found.set(String(r.id), r)
   return [...found.values()]
+}
+
+/** Above this many invoice numbers, loadInvoiceContext reads the whole table instead of looking them up */
+const CONTEXT_LOOKUP_MAX = 100
+
+function inChunks<T>(list: T[], size: number): T[][] {
+  const chunks: T[][] = []
+  for (let i = 0; i < list.length; i += size) chunks.push(list.slice(i, i + size))
+  return chunks
+}
+
+/** A key as a regex that allows spaces between its characters */
+function spacedPattern(key: string): string {
+  return [...key].map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*")
+}
+
+/** For listed records: every other record with the same party and invoice number, whatever its date, oldest first */
+export function otherCopies(rows: any[], context: any[], ledger: Ledger): Map<string, any[]> {
+  const groups = copyGroups(rows, context, ledger)
+  const out = new Map<string, any[]>()
+  for (const row of rows) {
+    const key = copyKey(row, ledger)
+    const others = key ? (groups.get(key) || []).filter((o) => String(o.id) !== String(row.id)) : []
+    if (others.length) out.set(String(row.id), others.sort(entryOrder))
+  }
+  return out
 }
 
 type TypoKind = "decimal_point" | "decimal_shift" | "extra_digit" | "gross_far_above_actual"
@@ -197,6 +303,30 @@ function grossBlank(row: any): boolean {
   return toCents(row.gross_taxable) === 0 && toCents(row.total_actual_amount) >= MIN_GAP_CENTS
 }
 
+/** The flags on one listed record, or null when there are none */
+export function rowChecks(row: any, copies: any[] | undefined): Record<string, any> | null {
+  const out: Record<string, any> = {}
+  if (copies?.length) {
+    const cents = toCents(row.gross_taxable)
+    out.same_invoice_number_on = {
+      other_records: copies.length,
+      copies: copies.slice(0, 3).map((o) => ({
+        invoice_number: String(o.invoice_number ?? "").trim(),
+        tax_month: o.tax_month,
+        gross_taxable: pesos(toCents(o.gross_taxable)),
+        same_amount: Math.abs(toCents(o.gross_taxable) - cents) <= SAME_AMOUNT_CENTS,
+        entered: phDate(o.created_at),
+      })),
+    }
+  }
+  const typo = amountTypo(row)
+  if (typo) {
+    out.possible_amount_typo = { looks_like: LOOKS_LIKE[typo.kind], bigger_amount: typo.bigger, difference: pesos(typo.gapCents) }
+  }
+  if (grossBlank(row)) out.gross_blank_with_actual_amount = true
+  return Object.keys(out).length ? out : null
+}
+
 function month(row: any): string {
   return String(row.tax_month || "").slice(0, 7) || "no tax month"
 }
@@ -205,8 +335,8 @@ function sortInvoices(list: string[]): string[] {
   return list.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
 }
 
-/** Running tally of the checks for one set of Sales records (a whole result, a month or a ranked group) */
-export class SalesCheckTally {
+/** Running tally of the checks for one set of records (a whole result, a month or a ranked group) */
+export class InvoiceCheckTally {
   records = 0
   grossCents = 0
   repeatRecords = 0
@@ -225,6 +355,8 @@ export class SalesCheckTally {
   private diffs: { row: any; first: any }[] = []
   private elsewhere: { row: any; first: any }[] = []
   private typos: { row: any; typo: AmountTypo }[] = []
+
+  constructor(private readonly ledger: Ledger = SALES_LEDGER) {}
 
   add(row: any, repeat?: InvoiceRepeat) {
     const cents = toCents(row.gross_taxable)
@@ -274,6 +406,7 @@ export class SalesCheckTally {
   }
 
   private repeatExample = ({ row, first }: { row: any; first: any }) => ({
+    ...(this.ledger.table === "purchases" ? { supplier: row.name } : {}),
     invoice_number: String(row.invoice_number).trim(),
     tax_month: row.tax_month,
     gross_taxable: pesos(toCents(row.gross_taxable)),
@@ -282,6 +415,7 @@ export class SalesCheckTally {
   })
 
   private elsewhereExample = ({ row, first }: { row: any; first: any }) => ({
+    ...(this.ledger.table === "purchases" ? { supplier: row.name } : {}),
     invoice_number: String(row.invoice_number).trim(),
     tax_month: row.tax_month,
     gross_taxable: pesos(toCents(row.gross_taxable)),
@@ -290,6 +424,7 @@ export class SalesCheckTally {
   })
 
   private typoExample = ({ row, typo }: { row: any; typo: AmountTypo }) => ({
+    ...(this.ledger.table === "purchases" ? { supplier: row.name } : {}),
     invoice_number: String(row.invoice_number ?? "").trim() || null,
     tax_month: row.tax_month,
     gross_taxable: pesos(toCents(row.gross_taxable)),
@@ -301,11 +436,12 @@ export class SalesCheckTally {
 
   /** full: every repeated invoice number and the blank-actual count, for a one-developer view */
   summary(opts: { examples: number; full?: boolean }): Record<string, any> {
+    const { party } = this.ledger
     const out: Record<string, any> = {}
     const byGross = (a: { row: any }, b: { row: any }) => toCents(b.row.gross_taxable) - toCents(a.row.gross_taxable)
     if (this.repeatRecords) {
       out.invoice_entered_again = {
-        what: "Same developer and invoice number entered earlier with the same amount (within ₱1), and both copies are counted in this total. Probably entered twice; accounting should confirm.",
+        what: `Same ${party} and invoice number entered earlier with the same amount (within ₱1), and both copies are counted in this total. ${this.ledger.againWhy}`,
         records: this.repeatRecords,
         gross_taxable: pesos(this.repeatCents),
         gross_taxable_without_them: pesos(this.grossCents - this.repeatCents),
@@ -315,7 +451,7 @@ export class SalesCheckTally {
     }
     if (this.elsewhereRecords) {
       out.also_recorded_outside_this_result = {
-        what: "Same developer, invoice number and amount also recorded on a record outside this date range or filter (usually another tax month). One of the copies is probably extra, but which month is right needs checking, so nothing is taken off this total.",
+        what: `Same ${party}, invoice number and amount also recorded on a record outside this date range or filter (usually another tax month). One of the copies is probably extra, but which month is right needs checking, so nothing is taken off this total.`,
         records: this.elsewhereRecords,
         gross_taxable: pesos(this.elsewhereCents),
         ...(opts.full ? { invoice_numbers: sortInvoices([...new Set(this.elsewhere.map((r) => String(r.row.invoice_number).trim()))]).slice(0, 80) } : {}),
@@ -324,7 +460,7 @@ export class SalesCheckTally {
     }
     if (this.diffRecords) {
       out.same_invoice_number_different_amount = {
-        what: "Same developer and invoice number entered earlier with a different amount: two invoices sharing a number, or a typo.",
+        what: `Same ${party} and invoice number entered earlier with a different amount: ${this.ledger.differentWhy}`,
         records: this.diffRecords,
         examples: [...this.diffs].sort(byGross).slice(0, opts.examples).map(this.repeatExample),
       }
@@ -356,24 +492,25 @@ export class SalesCheckTally {
 
   /** Plain sentences for an attention list */
   attention(): string[] {
+    const { record, party } = this.ledger
     const lines: string[] = []
     if (this.repeatRecords) {
       const invoices = sortInvoices([...new Set(this.repeats.map((r) => String(r.row.invoice_number).trim()))])
       const shown = invoices.slice(0, 6).join(", ") + (invoices.length > 6 ? ` and ${invoices.length - 6} more` : "")
       lines.push(
-        `${plural(this.repeatRecords, "Sales record")} ${this.repeatRecords === 1 ? "repeats an invoice number" : "repeat invoice numbers"} entered earlier for the same developer with the same amount, both copies counted here (${peso(this.repeatCents)} gross taxable; invoice ${shown}). If ${this.repeatRecords === 1 ? "it is a duplicate" : "they are duplicates"}, gross taxable is ${peso(this.grossCents - this.repeatCents)} rather than ${peso(this.grossCents)}. Accounting should confirm before anything is deleted.`
+        `${plural(this.repeatRecords, record)} ${this.repeatRecords === 1 ? "repeats an invoice number" : "repeat invoice numbers"} entered earlier for the same ${party} with the same amount, both copies counted here (${peso(this.repeatCents)} gross taxable; invoice ${shown}). If ${this.repeatRecords === 1 ? "it is a duplicate" : "they are duplicates"}, gross taxable is ${peso(this.grossCents - this.repeatCents)} rather than ${peso(this.grossCents)}. Accounting should confirm before anything is deleted.`
       )
     }
     if (this.elsewhereRecords) {
       const invoices = sortInvoices([...new Set(this.elsewhere.map((r) => String(r.row.invoice_number).trim()))])
       lines.push(
-        `${plural(this.elsewhereRecords, "Sales record")} (${peso(this.elsewhereCents)} gross taxable; invoice ${invoices.slice(0, 6).join(", ")}${invoices.length > 6 ? ` and ${invoices.length - 6} more` : ""}) ${this.elsewhereRecords === 1 ? "has" : "have"} the same invoice number and amount on another record outside this date range, usually another month. One copy is probably extra, but which month is right needs checking.`
+        `${plural(this.elsewhereRecords, record)} (${peso(this.elsewhereCents)} gross taxable; invoice ${invoices.slice(0, 6).join(", ")}${invoices.length > 6 ? ` and ${invoices.length - 6} more` : ""}) ${this.elsewhereRecords === 1 ? "has" : "have"} the same invoice number and amount on another record outside this date range, usually another month. One copy is probably extra, but which month is right needs checking.`
       )
     }
     if (this.diffRecords) {
       const invoices = sortInvoices([...new Set(this.diffs.map((r) => String(r.row.invoice_number).trim()))])
       lines.push(
-        `${plural(this.diffRecords, "Sales record")} ${this.diffRecords === 1 ? "reuses an invoice number" : "reuse invoice numbers"} already entered for the same developer with a different amount (invoice ${invoices.slice(0, 6).join(", ")}${invoices.length > 6 ? ` and ${invoices.length - 6} more` : ""}). Check whether these are separate invoices or a typo.`
+        `${plural(this.diffRecords, record)} ${this.diffRecords === 1 ? "reuses an invoice number" : "reuse invoice numbers"} already entered for the same ${party} with a different amount (invoice ${invoices.slice(0, 6).join(", ")}${invoices.length > 6 ? ` and ${invoices.length - 6} more` : ""}). Check whether these are ${this.ledger.differentCheck}.`
       )
     }
     const grossBigger = this.typos.filter((t) => t.typo.bigger === "gross_taxable").sort((a, b) => b.typo.gapCents - a.typo.gapCents)
@@ -382,8 +519,11 @@ export class SalesCheckTally {
         `Invoice ${String(row.invoice_number ?? "").trim() || "(none)"} (${month(row)}): gross taxable ${peso(toCents(row.gross_taxable))} but actual amount ${peso(toCents(row.total_actual_amount))}; ${LOOKS_LIKE[typo.kind]}. If the gross is the wrong one, it is overstated by ${peso(typo.gapCents)}.`
       )
     }
-    if (grossBigger.length > 3) {
-      lines.push(`${grossBigger.length - 3} more Sales ${grossBigger.length - 3 === 1 ? "record has" : "records have"} gross taxable far above the actual amount (see sales.data_checks).`)
+    const moreGross = grossBigger.length - 3
+    if (moreGross > 0) {
+      lines.push(
+        `${moreGross} more ${moreGross === 1 ? `${record} has` : `${record}s have`} gross taxable far above the actual amount (see ${this.ledger.checksPath}).`
+      )
     }
     const actualBigger = this.typos.filter((t) => t.typo.bigger === "total_actual_amount")
     if (actualBigger.length) {
@@ -392,12 +532,12 @@ export class SalesCheckTally {
         .slice(0, 4)
         .map(({ row }) => `${String(row.invoice_number ?? "").trim() || "(none)"} (${month(row)}: gross ${peso(toCents(row.gross_taxable))}, actual ${peso(toCents(row.total_actual_amount))})`)
       lines.push(
-        `${plural(actualBigger.length, "Sales record")} ${actualBigger.length === 1 ? "has" : "have"} an actual amount that looks like the gross with a typo (extra digit or decimal point): invoice ${list.join("; ")}${actualBigger.length > 4 ? ` and ${actualBigger.length - 4} more` : ""}. This does not change gross taxable.`
+        `${plural(actualBigger.length, record)} ${actualBigger.length === 1 ? "has" : "have"} an actual amount that looks like the gross with a typo (extra digit or decimal point): invoice ${list.join("; ")}${actualBigger.length > 4 ? ` and ${actualBigger.length - 4} more` : ""}. This does not change gross taxable.`
       )
     }
     if (this.grossBlankRecords) {
       lines.push(
-        `${plural(this.grossBlankRecords, "Sales record")} ${this.grossBlankRecords === 1 ? "has" : "have"} gross taxable 0 while an actual amount is filled in (${peso(this.grossBlankActualCents)} actual in total). Check whether the gross was left out.`
+        `${plural(this.grossBlankRecords, record)} ${this.grossBlankRecords === 1 ? "has" : "have"} gross taxable 0 while an actual amount is filled in (${peso(this.grossBlankActualCents)} actual in total). Check whether the gross was left out.`
       )
     }
     return lines

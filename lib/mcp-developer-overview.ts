@@ -36,12 +36,12 @@ import { loadReportLines, loadVouchers, voucherDuplicateGroups } from "@/lib/mcp
 import {
   SALES_ACTUAL_NOTE,
   SALES_CHECKS_NOTE,
-  SALES_CHECK_COLUMNS,
-  SalesCheckTally,
+  INVOICE_CHECK_COLUMNS,
+  InvoiceCheckTally,
   findInvoiceRepeats,
   invoiceKey,
   loadInvoiceContext,
-} from "@/lib/mcp-sales-checks"
+} from "@/lib/mcp-invoice-checks"
 
 /**
  * One developer across LRSync: payments recorded in Sales, cheques in Cheque Verification and, for Admin /
@@ -137,7 +137,7 @@ async function salesSection(supabase: SupabaseAdmin, words: string[], range: Dat
     let q: any = supabase
       .from("sales")
       .select(
-        [...SALES_CHECK_COLUMNS, "tax_type", "date_deposited", "user_full_name"].join(", "),
+        [...INVOICE_CHECK_COLUMNS, "tax_type", "date_deposited", "user_full_name"].join(", "),
         withCount ? { count: "exact" } : undefined
       )
       .eq("is_deleted", false)
@@ -154,8 +154,8 @@ async function salesSection(supabase: SupabaseAdmin, words: string[], range: Dat
     ? (await loadInvoiceContext(supabase, sales, (q) => ilikeWords(q, "name", dbWords(words)))).filter((r) => devMatches(r.name, words))
     : []
   const repeats = findInvoiceRepeats(sales, context)
-  const checks = new SalesCheckTally()
-  const monthChecks = new Map<string, SalesCheckTally>()
+  const checks = new InvoiceCheckTally()
+  const monthChecks = new Map<string, InvoiceCheckTally>()
 
   const months = new Map<string, { records: number; gross: number; actual: number }>()
   const taxTypes = new Map<string, { records: number; gross: number }>()
@@ -168,7 +168,7 @@ async function salesSection(supabase: SupabaseAdmin, words: string[], range: Dat
     const month = String(r.tax_month || "").slice(0, 7) || "unknown"
     const repeat = repeats.get(String(r.id))
     checks.add(r, repeat)
-    const mc = monthChecks.get(month) || new SalesCheckTally()
+    const mc = monthChecks.get(month) || new InvoiceCheckTally()
     mc.add(r, repeat)
     monthChecks.set(month, mc)
     const m = months.get(month) || { records: 0, gross: 0, actual: 0 }

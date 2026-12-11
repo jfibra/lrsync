@@ -33,14 +33,21 @@ import {
 } from "@/lib/mcp-commission-reports"
 import { DEVELOPER_TOOLS, DEVELOPER_TOOL_NAMES, executeDeveloperTool } from "@/lib/mcp-developer-overview"
 import {
+  INVOICE_CHECK_COLUMNS,
+  InvoiceCheckTally,
+  PURCHASES_AMOUNTS_NOTE,
+  PURCHASES_LEDGER,
+  PURCHASES_LIST_CHECKS_NOTE,
   SALES_ACTUAL_NOTE,
-  SALES_CHECKS_NOTE,
-  SALES_CHECK_COLUMNS,
-  SalesCheckTally,
+  SALES_LEDGER,
   findInvoiceRepeats,
+  invoiceChecksNote,
   loadInvoiceContext,
+  otherCopies,
+  rowChecks,
   type InvoiceRepeat,
-} from "@/lib/mcp-sales-checks"
+  type Ledger,
+} from "@/lib/mcp-invoice-checks"
 
 export type McpAccessLevel = "read_only" | "admin_full"
 
@@ -218,8 +225,8 @@ interface DataModule {
   groups?: Record<string, { column: string; kind: "company" | "person" | "category" }>
   /** The amount get_totals ranks groups by */
   rankAmount: string
-  /** get_totals also flags invoice numbers entered twice and gross/actual typos (Sales only) */
-  salesChecks?: boolean
+  /** get_totals also flags invoice numbers entered twice and gross/actual typos (Sales and Purchases) */
+  invoiceChecks?: Ledger
   /** Applied by get_totals only, so its totals match the stat tiles on the module's page. */
   totalsFilter?: (q: any) => any
   totalsNote?: string
@@ -247,7 +254,7 @@ const DATA_MODULES: Record<string, DataModule> = {
       encoder: { column: "user_full_name", kind: "person" },
     },
     rankAmount: "gross_taxable",
-    salesChecks: true,
+    invoiceChecks: SALES_LEDGER,
     totalsNote: SALES_ACTUAL_NOTE,
   },
   purchases: {
@@ -265,6 +272,8 @@ const DATA_MODULES: Record<string, DataModule> = {
       encoder: { column: "user_full_name", kind: "person" },
     },
     rankAmount: "gross_taxable",
+    invoiceChecks: PURCHASES_LEDGER,
+    totalsNote: PURCHASES_AMOUNTS_NOTE,
   },
   expense_items: {
     table: "expense_requests",
@@ -412,7 +421,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_totals",
     description:
-      "Add up peso amounts across ALL matching records, not just one page of rows. Use this for every 'how much', 'total' or 'top' question (Sales totals also flag invoice numbers entered twice and likely amount typos), e.g. total sales for November 2026, top 10 developers by sales this month, top suppliers or expense categories this year, who requested the most expenses, VAT vs non-VAT purchases, cheque deposits per area. Filter by date range, area, tax type, status, slip type, or text, and optionally break the totals down (ranked, largest first) by month, area, tax_type, status, slip_type, developer, supplier, payee, category, requester, encoder or recipient.",
+      "Add up peso amounts across ALL matching records, not just one page of rows. Use this for every 'how much', 'total' or 'top' question (Sales and Purchases totals also flag invoice numbers entered twice and likely amount typos), e.g. total sales for November 2026, top 10 developers by sales this month, top suppliers or expense categories this year, who requested the most expenses, VAT vs non-VAT purchases, cheque deposits per area. Filter by date range, area, tax type, status, slip type, or text, and optionally break the totals down (ranked, largest first) by month, area, tax_type, status, slip_type, developer, supplier, payee, category, requester, encoder or recipient.",
     accessLevel: "read_only",
     inputSchema: {
       type: "object",
@@ -463,7 +472,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "list_purchases",
     description:
-      "Search and list Purchases records, newest first, with each record's area. Returns at most 100 rows plus total_matching; use get_totals for sums.",
+      "Search and list Purchases records with each record's category, encoder and area: newest first, or largest first with sort 'largest' (for 'biggest purchases' questions). Rows that may be entered twice (same supplier and invoice number on another record) or have a likely gross/actual typo carry data_checks. Returns at most 100 rows plus total_matching; use get_totals for sums.",
     accessLevel: "read_only",
     inputSchema: {
       type: "object",
@@ -471,6 +480,12 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         search: { type: "string", description: "Search vendor name, TIN, invoice number, or remarks" },
         tax_type: { type: "string", enum: ["vat", "non-vat"] },
         area: { type: "string", description: "Area of the user who encoded the purchase, case-insensitive (e.g. Cebu, Davao)" },
+        category: { type: "string", description: "Purchase category, part of its name, case-insensitive (e.g. Meals, Hotel)" },
+        sort: {
+          type: "string",
+          enum: ["newest", "largest"],
+          description: "newest: most recently entered first (default). largest: highest gross_taxable first.",
+        },
         ...dateRangeProps("tax_month"),
         limit: LIMIT_PROP,
       },
@@ -811,11 +826,18 @@ function applyModuleFilters(
   return q
 }
 
+/** Purchase category names by id, deleted categories included (old records still point to them) */
+async function loadCategoryNames(supabase: SupabaseAdmin): Promise<Map<string, string>> {
+  const { data, error } = await supabase.from("purchases_categories").select("id, category")
+  if (error) throw error
+  return new Map((data || []).map((c: any) => [String(c.id), String(c.category ?? "").trim()]))
+}
+
 function listResult(
   key: string,
   rows: any[] | null,
   totalMatching: number | null,
-  opts: { totalsModule?: string; hint?: string } = {}
+  opts: { totalsModule?: string; hint?: string; extra?: Record<string, any> } = {}
 ): ToolResult {
   const list = rows || []
   const total = totalMatching ?? list.length
@@ -826,6 +848,7 @@ function listResult(
     }`
   }
   if (opts.hint) body.hint = opts.hint
+  if (opts.extra) Object.assign(body, opts.extra)
   body[key] = list
   return textResult(body)
 }
@@ -857,7 +880,7 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
   if (groupBy === "area") columns.add(mod.areaColumn || "user_uuid")
   if (groupColumn) columns.add(groupColumn)
   if (extraGroup) columns.add(extraGroup.column)
-  if (mod.salesChecks) for (const c of SALES_CHECK_COLUMNS) columns.add(c)
+  if (mod.invoiceChecks) for (const c of INVOICE_CHECK_COLUMNS) columns.add(c)
   const select = [...columns].join(", ")
 
   const { rows, total, truncated } = await fetchAllRows((withCount) => {
@@ -873,17 +896,16 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
   // Flags only; the totals below stay as recorded. A filter can leave the first copy of an invoice
   // outside the rows, so then the other copies are looked up by invoice number.
   let repeats = new Map<string, InvoiceRepeat>()
-  if (mod.salesChecks) {
+  const ledger = mod.invoiceChecks
+  if (ledger) {
     const narrowed = ["date_from", "date_to", "area", "tax_type", "search"].some((k) => String(args[k] ?? "").trim())
-    repeats = findInvoiceRepeats(rows, narrowed ? await loadInvoiceContext(supabase, rows) : [])
+    repeats = findInvoiceRepeats(rows, narrowed ? await loadInvoiceContext(supabase, rows, undefined, ledger) : [], ledger)
   }
 
   const areaOf = groupBy === "area" && !mod.areaColumn ? areaByUserId(profiles) : null
   const categoryNames = new Map<string, string>()
   if (extraGroup?.kind === "category") {
-    const { data, error } = await supabase.from("purchases_categories").select("id, category")
-    if (error) throw error
-    for (const c of data || []) categoryNames.set(String(c.id), String(c.category ?? "").trim())
+    for (const [id, name] of await loadCategoryNames(supabase)) categoryNames.set(id, name)
   }
   // Every spelling seen in each name group, to label the group and show what was merged
   const spellings = new Map<string, Map<string, number>>()
@@ -906,11 +928,11 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
   }
 
   // Sums are kept in centavos (integers) so adding thousands of amounts doesn't drift.
-  type Bucket = { record_count: number; cents: Record<string, number>; checks?: SalesCheckTally }
+  type Bucket = { record_count: number; cents: Record<string, number>; checks?: InvoiceCheckTally }
   const newBucket = (): Bucket => ({
     record_count: 0,
     cents: Object.fromEntries(mod.amounts.map((a) => [a.name, 0])),
-    ...(mod.salesChecks ? { checks: new SalesCheckTally() } : {}),
+    ...(ledger ? { checks: new InvoiceCheckTally(ledger) } : {}),
   })
   const overall = newBucket()
   const groups = new Map<string, Bucket>()
@@ -942,7 +964,7 @@ async function computeTotals(supabase: SupabaseAdmin, args: Record<string, any>)
     filters: Object.fromEntries(filterKeys.filter((k) => String(args[k] ?? "").trim()).map((k) => [k, args[k]])),
     ...toPesos(overall, 5),
   }
-  if (overall.checks?.hasFlags) result.data_checks_note = SALES_CHECKS_NOTE
+  if (ledger && overall.checks?.hasFlags) result.data_checks_note = invoiceChecksNote(ledger)
   if (groupBy !== "none") {
     const labelOf = (key: string) => {
       const seen = spellings.get(key)
@@ -1096,20 +1118,17 @@ export async function executeMcpTool(
         return await computeTotals(supabase, args)
       }
 
-      case "list_sales":
-      case "list_purchases": {
-        const moduleName = toolName === "list_sales" ? "sales" : "purchases"
-        const mod = DATA_MODULES[moduleName]
+      case "list_sales": {
+        const mod = DATA_MODULES.sales
         const range = readDateRange(args)
-        // Always load profiles: they give each row its area (sales & purchases have no area column)
+        // Always load profiles: they give each row its area (sales has no area column)
         const { profiles, areaUserIds } = await resolveArea(supabase, mod, args, true)
-        const columns: string =
-          moduleName === "sales"
-            ? "id, tax_month, tin, name, tax_type, invoice_number, gross_taxable, total_actual_amount, pickup_date, remarks, user_uuid, created_at"
-            : "id, tax_month, tin, name, tax_type, invoice_number, gross_taxable, total_actual_amount, remarks, user_uuid, created_at"
         let q: any = supabase
           .from(mod.table)
-          .select(columns, { count: "exact" })
+          .select(
+            "id, tax_month, tin, name, tax_type, invoice_number, gross_taxable, total_actual_amount, pickup_date, remarks, user_uuid, created_at",
+            { count: "exact" }
+          )
           .order("created_at", { ascending: false })
           .limit(clampLimit(args.limit))
         q = applyModuleFilters(q, mod, args, range, areaUserIds)
@@ -1117,7 +1136,65 @@ export async function executeMcpTool(
         if (error) throw error
         const areaOf = areaByUserId(profiles)
         const rows = (data || []).map(({ user_uuid, ...row }: any) => ({ ...row, area: areaOf.get(user_uuid) ?? null }))
-        return listResult(moduleName, rows, count, { totalsModule: moduleName })
+        return listResult("sales", rows, count, { totalsModule: "sales" })
+      }
+
+      case "list_purchases": {
+        const mod = DATA_MODULES.purchases
+        const range = readDateRange(args)
+        // Always load profiles: they give each row its area (purchases has no area column)
+        const { profiles, areaUserIds } = await resolveArea(supabase, mod, args, true)
+        const categoryNames = await loadCategoryNames(supabase)
+        const categoryText = String(args.category ?? "").trim().toLowerCase()
+        let categoryIds: string[] | null = null
+        if (categoryText) {
+          categoryIds = [...categoryNames].filter(([, name]) => name.toLowerCase().includes(categoryText)).map(([id]) => id)
+          if (!categoryIds.length) {
+            const known = [...new Set(categoryNames.values())].filter(Boolean).sort()
+            return listResult("purchases", [], 0, { hint: `No purchase category matches "${args.category}". Categories: ${known.join(", ")}.` })
+          }
+        }
+        const largest = String(args.sort ?? "").trim() === "largest"
+        let q: any = supabase
+          .from(mod.table)
+          .select(
+            "id, tax_month, tin, name, tax_type, invoice_number, gross_taxable, total_actual_amount, category_id, user_full_name, remarks, user_uuid, created_at",
+            { count: "exact" }
+          )
+        q = largest
+          ? q.order("gross_taxable", { ascending: false, nullsFirst: false }).order("created_at", { ascending: false })
+          : q.order("created_at", { ascending: false })
+        q = q.limit(clampLimit(args.limit))
+        q = applyModuleFilters(q, mod, args, range, areaUserIds)
+        if (categoryIds) q = q.in("category_id", categoryIds)
+        const { data, error, count } = await q
+        if (error) throw error
+        const found = data || []
+        // Flags only, for accounting to confirm: other records with the same supplier and invoice number
+        // (any tax month) and gross/actual typos
+        const copies = otherCopies(found, await loadInvoiceContext(supabase, found, undefined, PURCHASES_LEDGER), PURCHASES_LEDGER)
+        const areaOf = areaByUserId(profiles)
+        let flagged = 0
+        const rows = found.map(({ user_uuid, category_id, user_full_name, created_at, ...row }: any) => {
+          const checks = rowChecks(row, copies.get(String(row.id)))
+          if (checks) flagged++
+          return {
+            ...row,
+            category: category_id ? categoryNames.get(String(category_id)) || "(unknown category)" : null,
+            encoder: user_full_name ?? null,
+            area: areaOf.get(user_uuid) ?? null,
+            created_at,
+            ...(checks ? { data_checks: checks } : {}),
+          }
+        })
+        return listResult("purchases", rows, count, {
+          totalsModule: "purchases",
+          extra: {
+            sorted_by: largest ? "gross_taxable, largest first" : "newest entered first",
+            ...(flagged ? { records_with_data_checks: flagged, data_checks_note: PURCHASES_LIST_CHECKS_NOTE } : {}),
+            amounts_note: PURCHASES_AMOUNTS_NOTE,
+          },
+        })
       }
 
       case "list_expense_requests": {
