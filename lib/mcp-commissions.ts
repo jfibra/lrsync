@@ -32,15 +32,15 @@ export interface CommissionToolDefinition {
   inputSchema: Record<string, any>
 }
 
-type Role = "agent" | "team_leader" | "unit_manager"
+export type Role = "agent" | "team_leader" | "unit_manager"
 
-const ROLE_COLUMNS: Record<Role, { name: string; rate: string; share: string; vat: string; ewt: string; net: string }> = {
+export const ROLE_COLUMNS: Record<Role, { name: string; rate: string; share: string; vat: string; ewt: string; net: string }> = {
   agent: { name: "agent_name", rate: "agents_rate", share: "agent_amount", vat: "agent_vat", ewt: "agent_ewt", net: "agent_net_comm" },
   team_leader: { name: "tl_name", rate: "tl_rate", share: "tl_amount", vat: "tl_vat", ewt: "tl_ewt", net: "tl_net_comm" },
   unit_manager: { name: "um_name", rate: "um_rate", share: "um_amount", vat: "um_vat", ewt: "um_ewt", net: "um_net_comm" },
 }
-const ROLES = Object.keys(ROLE_COLUMNS) as Role[]
-const ROLE_LABEL: Record<string, string> = { agent: "Agent", team_leader: "Team Leader", unit_manager: "Unit Manager" }
+export const ROLES = Object.keys(ROLE_COLUMNS) as Role[]
+export const ROLE_LABEL: Record<string, string> = { agent: "Agent", team_leader: "Team Leader", unit_manager: "Unit Manager" }
 
 const BREAKDOWN_COLUMNS = [
   "uuid",
@@ -149,7 +149,7 @@ export const COMMISSION_TOOL_NAMES = new Set(COMMISSION_TOOLS.map((t) => t.name)
 
 // ================= small helpers =================
 
-function normName(value: unknown): string {
+export function normName(value: unknown): string {
   return String(value ?? "")
     .normalize("NFD")
     .replace(/[̀-ͯ]/g, "")
@@ -160,7 +160,7 @@ function normName(value: unknown): string {
 }
 
 /** Search words: letters and digits only, so they are safe inside PostgREST filter strings. */
-function nameWords(value: unknown): string[] {
+export function nameWords(value: unknown): string[] {
   return normName(value)
     .split(" ")
     .filter((w) => w.length > 1)
@@ -171,7 +171,7 @@ function nameWords(value: unknown): string[] {
  * Every search word starts a word of the name ("ana" matches "Ana Reyes", not "Mariana").
  * Names typed without spaces ("AlejandroManalac") match the full search typed in the same order.
  */
-function nameMatches(value: unknown, words: string[]): boolean {
+export function nameMatches(value: unknown, words: string[]): boolean {
   if (words.length === 0) return false
   const name = normName(value)
   if (words.every((w) => ` ${name}`.includes(` ${w}`))) return true
@@ -179,41 +179,41 @@ function nameMatches(value: unknown, words: string[]): boolean {
 }
 
 /** One key per person however the spaces were typed */
-function personKey(value: unknown): string {
+export function personKey(value: unknown): string {
   return normName(value).replace(/ /g, "")
 }
 
-function anyColumnHasWords(columns: string[], words: string[]): string {
+export function anyColumnHasWords(columns: string[], words: string[]): string {
   return columns
     .map((c) => (words.length === 1 ? `${c}.ilike.%${words[0]}%` : `and(${words.map((w) => `${c}.ilike.%${w}%`).join(",")})`))
     .join(",")
 }
 
-function ilikeWords(q: any, column: string, words: string[]) {
+export function ilikeWords(q: any, column: string, words: string[]) {
   for (const w of words) q = q.ilike(column, `%${w}%`)
   return q
 }
 
-function normStatus(value: unknown): string {
+export function normStatus(value: unknown): string {
   return String(value ?? "").toLowerCase().replace(/_/g, " ").trim()
 }
 
-function clean(value: unknown): string | null {
+export function clean(value: unknown): string | null {
   const text = String(value ?? "").replace(/\s+/g, " ").trim()
   return text || null
 }
 
-function num(value: unknown): number | null {
+export function num(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null
   const n = Number(value)
   return Number.isFinite(n) ? n : null
 }
 
-function pesos(cents: number): number {
+export function pesos(cents: number): number {
   return cents / 100
 }
 
-function phDate(value: unknown): string | null {
+export function phDate(value: unknown): string | null {
   if (!value) return null
   const ms = new Date(String(value)).getTime()
   if (Number.isNaN(ms)) return String(value)
@@ -246,7 +246,7 @@ interface ReleaseIndex {
   byVoucherNumber: Map<string, any>
 }
 
-async function loadReleaseIndex(supabase: SupabaseAdmin): Promise<{ releases: any[]; index: ReleaseIndex }> {
+export async function loadReleaseIndex(supabase: SupabaseAdmin): Promise<{ releases: any[]; index: ReleaseIndex }> {
   const { rows } = await fetchAllRows((withCount) =>
     supabase
       .from("commission_releases")
@@ -255,13 +255,18 @@ async function loadReleaseIndex(supabase: SupabaseAdmin): Promise<{ releases: an
   )
   const index: ReleaseIndex = { byVoucherId: new Map(), byVoucherNumber: new Map() }
   for (const rel of rows) {
-    for (const id of Array.isArray(rel.voucher_ids) ? rel.voucher_ids : []) index.byVoucherId.set(String(id), rel)
-    for (const n of Array.isArray(rel.voucher_numbers) ? rel.voucher_numbers : []) index.byVoucherNumber.set(String(n), rel)
+    const ids = Array.isArray(rel.voucher_ids) ? rel.voucher_ids : []
+    for (const id of ids) index.byVoucherId.set(String(id), rel)
+    // Voucher numbers are not unique (e.g. one number on dozens of slips), so a release is matched by
+    // number only when it has no voucher ids at all
+    if (ids.length === 0) {
+      for (const n of Array.isArray(rel.voucher_numbers) ? rel.voucher_numbers : []) index.byVoucherNumber.set(String(n), rel)
+    }
   }
   return { releases: rows, index }
 }
 
-function releaseOf(voucher: any, index: ReleaseIndex): any | null {
+export function releaseOf(voucher: any, index: ReleaseIndex): any | null {
   return index.byVoucherId.get(String(voucher.id)) || index.byVoucherNumber.get(String(voucher.voucher_number)) || null
 }
 
@@ -285,7 +290,7 @@ type StageKey =
   | "released"
   | "in_release_other"
 
-const STAGE_LABEL: Record<StageKey, string> = {
+export const STAGE_LABEL: Record<StageKey, string> = {
   not_in_release: "Voucher issued, not yet in a release",
   for_invoice_issuance: "In a release, waiting for invoice / BIR 2307",
   for_approval: "In a release, waiting for approval",
@@ -295,7 +300,7 @@ const STAGE_LABEL: Record<StageKey, string> = {
 }
 
 /** Same rule as the agent Commission Assistant: released = approved + (POT uploaded or emailed). */
-function stageOf(rel: any | null): StageKey {
+export function stageOf(rel: any | null): StageKey {
   if (!rel) return "not_in_release"
   const status = normStatus(rel.status).replace(/ /g, "_")
   if (status === "for_invoice_issuance") return "for_invoice_issuance"
@@ -580,7 +585,7 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
   }
   if (repeats.separateLines > 0) {
     attention.push(
-      `${plural(repeats.separateLines, "more report line")} (${peso(repeats.separateCents)} net) ${repeats.separateLines === 1 ? "repeats" : "repeat"} the same amount on different active Sales records. They may be separate payments of the same size; check before approving.`
+      `${plural(repeats.separateLines, "more report line")} (${peso(repeats.separateCents)} net) ${repeats.separateLines === 1 ? "repeats" : "repeat"} the same amount on different active Sales records or installment labels. They may be separate payments of the same size; check before approving.`
     )
   }
   if (noAmount > 0) {
@@ -649,7 +654,16 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
   return textResult(result)
 }
 
-type LineEntry = { sortKey: string; line: ReturnType<typeof reportLine>; netCents: number; shareCents: number; row: any; role: Role }
+/** The fields of a report line that totals and duplicate checks need; reportLine() returns more. */
+export interface LineInfo {
+  report_number: string
+  report_date: string | null
+  report_status: string
+  net_pay: number | null
+  [key: string]: any
+}
+
+export type LineEntry = { sortKey: string; line: LineInfo; netCents: number; shareCents: number; row: any; role: Role }
 
 interface Source {
   label: string
@@ -695,25 +709,37 @@ function sourceOut(s: Source) {
   }
 }
 
-function plural(n: number, word: string): string {
+export function plural(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? "" : "s"}`
 }
 
-function peso(cents: number): string {
+export function peso(cents: number): string {
   return `₱${(cents / 100).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
+/** Release labels on report lines that do not name an installment */
+const GENERIC_LABELS = new Set(["", "new", "pending", "unencoded sale", "na", "n a", "none"])
+
+function installmentLabel(row: any): string {
+  const label = normName(row?.status)
+  return GENERIC_LABELS.has(label) ? "" : label
+}
+
 /**
- * Report lines for the same sale, role and amount that appear more than once (often a report generated twice,
- * minutes apart). One copy is kept per active Sales record; the other copies (same Sales record, a deleted
- * Sales record, or no Sales record) are "likely duplicates". Copies on different active Sales records may be
- * separate payments of the same size. Nothing is removed; this only flags.
+ * Report lines for the same person, sale, role and amount that appear more than once (usually a report
+ * generated again minutes later). One copy is kept per active Sales record and per installment label
+ * ("tranche 1", "tranche 2"); the other copies (same Sales record and label, a deleted Sales record, or no
+ * Sales record) are "likely duplicates". Kept copies beyond the first may be separate payments of the same
+ * size. Nothing is removed; this only flags.
  */
-function findRepeatedLines(lines: LineEntry[], deletedSales: Set<string>) {
+export function findRepeatedLines(lines: LineEntry[], deletedSales: Set<string>) {
   const groups = new Map<string, LineEntry[]>()
   for (const l of lines) {
-    const sale = l.row.lrsalesid ? `lr:${l.row.lrsalesid}` : `c:${normName(l.row.client)}|${normName(l.row.developer)}`
-    const key = `${l.role}|${sale}|${toCents(l.row.comm)}|${l.netCents}`
+    // without an LR App sale id, the client, developer and reservation date stand in for the sale
+    const sale = l.row.lrsalesid
+      ? `lr:${l.row.lrsalesid}`
+      : `c:${normName(l.row.client)}|${normName(l.row.developer)}|${l.row.reservation_date ?? ""}`
+    const key = `${l.role}|${personKey(l.row[ROLE_COLUMNS[l.role].name])}|${sale}|${toCents(l.row.comm)}|${l.netCents}`
     const list = groups.get(key) || []
     list.push(l)
     groups.set(key, list)
@@ -731,15 +757,18 @@ function findRepeatedLines(lines: LineEntry[], deletedSales: Set<string>) {
   const found: Array<Record<string, any> & { sort: number }> = []
   for (const list of groups.values()) {
     if (list.length < 2) continue
-    // keep the oldest copy on each active Sales record (or the oldest copy if none is active)
+    // keep the oldest copy for each active Sales record and each installment label (or the oldest copy if none)
     const ordered = [...list].sort((a, b) => Number(!liveRecord(a)) - Number(!liveRecord(b)) || a.sortKey.localeCompare(b.sortKey))
     const kept: LineEntry[] = []
     const keptRecords = new Set<string>()
+    const keptLabels = new Set<string>()
     for (const l of ordered) {
       const rec = liveRecord(l)
-      if (rec && !keptRecords.has(rec)) {
+      const label = installmentLabel(l.row)
+      if ((rec && !keptRecords.has(rec)) || (label && !keptLabels.has(label))) {
         kept.push(l)
-        keptRecords.add(rec)
+        if (rec) keptRecords.add(rec)
+        if (label) keptLabels.add(label)
       }
     }
     if (kept.length === 0) kept.push(ordered[0])
@@ -751,6 +780,7 @@ function findRepeatedLines(lines: LineEntry[], deletedSales: Set<string>) {
     separateCents += (kept.length - 1) * each
     const first = list[0]
     found.push({
+      name: clean(first.row[ROLE_COLUMNS[first.role].name]),
       client: clean(first.row.client),
       developer: clean(first.row.developer),
       role: ROLE_LABEL[first.role],
@@ -762,11 +792,17 @@ function findRepeatedLines(lines: LineEntry[], deletedSales: Set<string>) {
         kept.length === 1
           ? "likely the same commission entered more than once"
           : extras.length
-            ? "partly repeated; copies on different active Sales records may be separate payments"
-            : "same amount on different active Sales records; may be separate payments",
+            ? "partly repeated; copies on different active Sales records or with different installment labels may be separate payments"
+            : "same amount on different active Sales records or installments; may be separate payments",
       reports: [...list]
         .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
-        .map((l) => ({ report_number: l.line.report_number, date: l.line.report_date, status: l.line.report_status, sales_record: salesRecordState(l) })),
+        .map((l) => ({
+          report_number: l.line.report_number,
+          date: l.line.report_date,
+          status: l.line.report_status,
+          installment: clean(l.row.status),
+          sales_record: salesRecordState(l),
+        })),
       sort: (list.length - 1) * each,
     })
   }
@@ -780,7 +816,7 @@ function findRepeatedLines(lines: LineEntry[], deletedSales: Set<string>) {
       likely_duplicates: { lines: likely.size, net_pay: pesos(likelyCents) },
       maybe_separate_payments: { lines: separateLines, net_pay: pesos(separateCents) },
       meaning:
-        "Groups of report lines with the same sale, role, gross commission and net pay. One copy per active Sales record is counted as real; the other copies (same Sales record, a deleted Sales record, or no Sales record) are likely duplicates. Copies on different active Sales records may be separate payments of the same size. sales_record on each report: active, deleted or none.",
+        "Groups of report lines with the same person, sale, role, gross commission and net pay. One copy per active Sales record and per installment label (e.g. tranche 1, tranche 2) is counted as real; the other copies (same Sales record and label, a deleted Sales record, or no Sales record) are likely duplicates. Other kept copies may be separate payments of the same size. sales_record on each report: active, deleted or none.",
       groups: found.slice(0, 15).map(({ sort, ...g }) => g),
     },
   }

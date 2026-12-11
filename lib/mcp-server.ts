@@ -19,6 +19,11 @@ import {
   type ToolResult,
 } from "@/lib/mcp-helpers"
 import { COMMISSION_TOOLS, COMMISSION_TOOL_NAMES, executeCommissionTool } from "@/lib/mcp-commissions"
+import {
+  COMMISSION_REPORT_TOOLS,
+  COMMISSION_REPORT_TOOL_NAMES,
+  executeCommissionReportTool,
+} from "@/lib/mcp-commission-reports"
 
 export type McpAccessLevel = "read_only" | "admin_full"
 
@@ -591,6 +596,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
 
   // ================= AGENT COMMISSIONS (Admin / Super Admin, read-only) =================
   ...COMMISSION_TOOLS.map((t) => ({ ...t, accessLevel: "read_only" as const, staffOnly: true })),
+  ...COMMISSION_REPORT_TOOLS.map((t) => ({ ...t, accessLevel: "read_only" as const, staffOnly: true })),
 ]
 
 function canUseTool(tool: McpToolDefinition, auth: McpAuthContext): boolean {
@@ -885,6 +891,9 @@ export async function executeMcpTool(
   try {
     if (COMMISSION_TOOL_NAMES.has(toolName)) {
       return await executeCommissionTool(toolName, args, supabase)
+    }
+    if (COMMISSION_REPORT_TOOL_NAMES.has(toolName)) {
+      return await executeCommissionReportTool(toolName, args, supabase)
     }
 
     switch (toolName) {
