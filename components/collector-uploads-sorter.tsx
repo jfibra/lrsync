@@ -9,21 +9,33 @@ import {
   COLLECTOR_UPLOAD_FILES_TABLE,
   COLLECTOR_UPLOAD_FILE_COLUMNS,
   COLLECTOR_UPLOADS_SQL_SCRIPT,
+  FILE_SORT_OPTIONS,
   autoSortFiles,
   buildGroupDraft,
   checkGroupDraft,
+  documentDateOf,
   explainGroup,
   fileKeyFacts,
   formatPeso,
   getCategoryInfo,
+  invoiceNumberOf,
   isSortable,
   isStuckReading,
+  matchHintsForSelection,
+  suggestedCategory,
   parseMoney,
+  primaryAmount,
+  sortFiles,
+  voucherNumberOf,
   type AutoGroupKind,
+  type CollectorDocCategory,
   type CollectorUploadFile,
+  type FileSortKey,
   type GroupCheck,
   type GroupDraft,
   type MatchConfidence,
+  type MatchHint,
+  type SortDirection,
 } from "@/lib/collector-uploads"
 import { groupFilesIntoRecord, readCollectorUpload } from "@/lib/collector-uploads-client"
 import { MAX_AI_ATTEMPTS } from "@/lib/reader-review"
@@ -38,6 +50,7 @@ import {
   fileMatchesSearch,
   logUserFrom,
   manilaTime,
+  saveFileCategory,
   type StaffRole,
 } from "@/components/collector-upload-dialogs"
 import { SetupScriptBanner } from "@/components/reader-review"
@@ -50,13 +63,19 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
+  ArrowUpDown,
   Calendar,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Inbox,
+  LayoutGrid,
   Layers,
   Link2,
+  List as ListIcon,
   Loader2,
   Paperclip,
   RefreshCw,
@@ -151,6 +170,8 @@ export function useCollectorUploadsPendingCount(role: StaffRole, assignedArea: s
 // ---------------------------------------------------------------------------
 
 type ListMode = "auto" | "pending" | "day"
+type Layout = "photos" | "list"
+const VIEW_PREFS_KEY = "collector-uploads-view"
 type ShowFilter = "pending" | "grouped" | "all"
 type CategoryFilter = "all" | "unsorted" | "problems" | string
 
@@ -277,6 +298,39 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
   const [movingKey, setMovingKey] = useState<string | null>(null)
   const [confirmMove, setConfirmMove] = useState(false)
   const [bulkMove, setBulkMove] = useState<{ done: number; total: number } | null>(null)
+
+  const [layout, setLayout] = useState<Layout>("photos")
+  const [sortBy, setSortBy] = useState<FileSortKey>("type")
+  const [sortDir, setSortDir] = useState<SortDirection>("asc")
+  const [typeBusy, setTypeBusy] = useState<Set<string>>(new Set())
+
+  // Photos / List and the sort are remembered on this computer
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(VIEW_PREFS_KEY) || "{}")
+      if (saved.layout === "photos" || saved.layout === "list") setLayout(saved.layout)
+      if (FILE_SORT_OPTIONS.some((o) => o.key === saved.sortBy) && saved.sortBy !== "match") setSortBy(saved.sortBy)
+      if (saved.sortDir === "asc" || saved.sortDir === "desc") setSortDir(saved.sortDir)
+    } catch {
+      // ignore
+    }
+  }, [])
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(VIEW_PREFS_KEY, JSON.stringify({ layout, sortBy, sortDir }))
+    } catch {
+      // ignore
+    }
+  }, [layout, sortBy, sortDir])
+
+  /** Sort by a column; choosing the same column again flips the order. */
+  const sortOn = (key: FileSortKey) => {
+    if (key === sortBy) setSortDir((d) => (d === "asc" ? "desc" : "asc"))
+    else {
+      setSortBy(key)
+      setSortDir(key === "amount" || key === "uploaded" || key === "date" ? "desc" : "asc")
+    }
+  }
 
   const scopedArea = role !== "super_admin" ? profile?.assigned_area || null : null
 
@@ -419,47 +473,14 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
     return counts
   }, [files])
 
-  const dayGroups = useMemo<DayGroup[]>(() => {
-    const byDay = new Map<string, Map<string, BatchGroup>>()
-    for (const f of visible) {
-      const dayKey = f.batch_date || ""
-      if (!byDay.has(dayKey)) byDay.set(dayKey, new Map())
-      const batches = byDay.get(dayKey)!
-      if (!batches.has(f.batch_id)) {
-        batches.set(f.batch_id, {
-          batchId: f.batch_id,
-          developerName: f.developer_name,
-          collectorName: f.collector_name,
-          area: f.assigned_area,
-          files: [],
-        })
-      }
-      batches.get(f.batch_id)!.files.push(f)
-    }
-    return Array.from(byDay.entries())
-      .sort(([a], [b]) => b.localeCompare(a))
-      .map(([dayKey, batches]) => {
-        const list = Array.from(batches.values()).sort(
-          (a, b) => (a.developerName || "").localeCompare(b.developerName || "") || (a.collectorName || "").localeCompare(b.collectorName || "")
-        )
-        for (const b of list) {
-          b.files.sort(
-            (x, y) =>
-              (getCategoryInfo(x.doc_category)?.order ?? 9) - (getCategoryInfo(y.doc_category)?.order ?? 9) ||
-              x.created_at.localeCompare(y.created_at)
-          )
-        }
-        const all = list.flatMap((b) => b.files)
-        return { day: dayKey || null, batches: list, fileCount: all.length, pendingCount: all.filter((f) => !f.group_id).length }
-      })
-  }, [visible])
+  const selectedFiles = useMemo(() => files.filter((f) => selected.has(f.id) && !f.group_id), [files, selected])
+
 
   const fileById = useMemo(() => {
     const map = new Map(extraFiles)
     for (const f of files) map.set(f.id, f)
     return map
   }, [files, extraFiles])
-  const selectedFiles = useMemo(() => files.filter((f) => selected.has(f.id) && !f.group_id), [files, selected])
   const detailFile = detailId ? fileById.get(detailId) || null : null
 
   const waiting = useMemo(() => {
@@ -530,6 +551,41 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
     for (const g of autoViews) for (const f of g.files) map.set(f.id, g.index)
     return map
   }, [autoViews])
+
+  // Files that could go with the ticked ones (in Auto Sort, only files not already in a group)
+  const hints = useMemo(
+    () => matchHintsForSelection(selectedFiles, mode === "auto" ? pendingFiles.filter((f) => !autoPlaced.has(f.id)) : files),
+    [selectedFiles, files, mode, pendingFiles, autoPlaced]
+  )
+
+  const dayGroups = useMemo<DayGroup[]>(() => {
+    const byDay = new Map<string, Map<string, BatchGroup>>()
+    for (const f of visible) {
+      const dayKey = f.batch_date || ""
+      if (!byDay.has(dayKey)) byDay.set(dayKey, new Map())
+      const batches = byDay.get(dayKey)!
+      if (!batches.has(f.batch_id)) {
+        batches.set(f.batch_id, {
+          batchId: f.batch_id,
+          developerName: f.developer_name,
+          collectorName: f.collector_name,
+          area: f.assigned_area,
+          files: [],
+        })
+      }
+      batches.get(f.batch_id)!.files.push(f)
+    }
+    return Array.from(byDay.entries())
+      .sort(([a], [b]) => b.localeCompare(a))
+      .map(([dayKey, batches]) => {
+        const list = Array.from(batches.values()).sort(
+          (a, b) => (a.developerName || "").localeCompare(b.developerName || "") || (a.collectorName || "").localeCompare(b.collectorName || "")
+        )
+        for (const b of list) b.files = sortFiles(b.files, sortBy, sortDir, hints)
+        const all = list.flatMap((b) => b.files)
+        return { day: dayKey || null, batches: list, fileCount: all.length, pendingCount: all.filter((f) => !f.group_id).length }
+      })
+  }, [visible, sortBy, sortDir, hints])
 
   const leftovers = useMemo(() => {
     const rest = pendingFiles.filter((f) => !autoPlaced.has(f.id))
@@ -680,6 +736,34 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
       }
       return next
     })
+  }
+
+  /** Changes what kind of document one or more files are (e.g. "Other" -> Check Voucher). */
+  const setFileTypes = async (targets: CollectorUploadFile[], category: CollectorDocCategory) => {
+    const todo = targets.filter((f) => !f.group_id && f.doc_category !== category)
+    if (todo.length === 0) return
+    setTypeBusy((prev) => new Set([...prev, ...todo.map((f) => f.id)]))
+    let done = 0
+    try {
+      for (const f of todo) {
+        const updated = await saveFileCategory(f.id, category)
+        if (updated) {
+          updateFile(updated)
+          done++
+        }
+      }
+    } finally {
+      setTypeBusy((prev) => {
+        const next = new Set(prev)
+        for (const f of todo) next.delete(f.id)
+        return next
+      })
+    }
+    if (todo.length > 1 && done > 0) toast.success(`${done} file${done === 1 ? "" : "s"} set to ${getCategoryInfo(category)?.label}`)
+  }
+
+  const tickMatches = () => {
+    setSelected((prev) => new Set([...prev, ...hints.keys()]))
   }
 
   const readOne = useCallback(
@@ -856,6 +940,53 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border bg-white p-1 shadow-sm" role="group" aria-label="Show files as">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={layout === "photos" ? "default" : "ghost"}
+                  className={layout === "photos" ? "bg-[#001f3f] text-white" : "text-slate-700"}
+                  onClick={() => setLayout("photos")}
+                  title="Show the files as photos"
+                >
+                  <LayoutGrid className="h-4 w-4 mr-1.5" /> Photos
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={layout === "list" ? "default" : "ghost"}
+                  className={layout === "list" ? "bg-[#001f3f] text-white" : "text-slate-700"}
+                  onClick={() => setLayout("list")}
+                  title="Show the files as a list with their numbers and amounts side by side"
+                >
+                  <ListIcon className="h-4 w-4 mr-1.5" /> List
+                </Button>
+              </div>
+              <div className="flex items-center gap-1">
+                <Select value={sortBy} onValueChange={(v) => sortOn(v as FileSortKey)}>
+                  <SelectTrigger className="h-8 w-[200px] bg-white text-xs" aria-label="Sort files by">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {FILE_SORT_OPTIONS.map((o) => (
+                      <SelectItem key={o.key} value={o.key}>
+                        Sort: {o.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 px-2 bg-white"
+                  onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+                  title={sortDir === "asc" ? "Lowest / first on top (click to flip)" : "Highest / last on top (click to flip)"}
+                  aria-label="Flip the sort order"
+                >
+                  {sortDir === "asc" ? <ArrowUp className="h-4 w-4" /> : <ArrowDown className="h-4 w-4" />}
+                </Button>
+              </div>
               {(waiting.length > 0 || bulkReading) && (
                 <Button
                   type="button"
@@ -970,8 +1101,16 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
           groups={visibleAutoViews}
           totalGroups={autoViews.length}
           readyCount={readyGroups.length}
-          unmatched={leftovers.unmatched.filter((f) => fileMatchesSearch(f, search))}
-          attention={leftovers.attention.filter((f) => fileMatchesSearch(f, search))}
+          unmatched={sortFiles(leftovers.unmatched.filter((f) => fileMatchesSearch(f, search)), sortBy, sortDir, hints)}
+          attention={sortFiles(leftovers.attention.filter((f) => fileMatchesSearch(f, search)), sortBy, sortDir, hints)}
+          layout={layout}
+          sortBy={sortBy}
+          sortDir={sortDir}
+          onSort={sortOn}
+          hints={hints}
+          typeBusy={typeBusy}
+          onSetType={(f, c) => setFileTypes([f], c)}
+          onSetTypes={(list, c) => setFileTypes(list, c)}
           edited={Boolean(auto?.edited)}
           newSinceSort={newSinceSort}
           movingKey={movingKey}
@@ -1026,18 +1165,35 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
                   {group.pendingCount !== group.fileCount ? ` · ${group.pendingCount} pending` : ""}
                 </span>
               </div>
-              {group.batches.map((batch) => (
-                <BatchCard
-                  key={batch.batchId}
-                  batch={batch}
-                  note={batchNotes[batch.batchId]}
+              {layout === "list" ? (
+                <MatchTable
+                  files={sortFiles(group.batches.flatMap((b) => b.files), sortBy, sortDir, hints)}
                   selected={selected}
+                  hints={hints}
                   readingIds={readingIds}
+                  typeBusy={typeBusy}
+                  sortBy={sortBy}
+                  sortDir={sortDir}
+                  onSort={sortOn}
                   onToggle={toggleSelect}
-                  onToggleAll={() => selectBatchPending(batch)}
                   onOpen={(id) => setDetailId(id)}
+                  onSetType={(f, c) => setFileTypes([f], c)}
                 />
-              ))}
+              ) : (
+                group.batches.map((batch) => (
+                  <BatchCard
+                    key={batch.batchId}
+                    batch={batch}
+                    note={batchNotes[batch.batchId]}
+                    selected={selected}
+                    hints={hints}
+                    readingIds={readingIds}
+                    onToggle={toggleSelect}
+                    onToggleAll={() => selectBatchPending(batch)}
+                    onOpen={(id) => setDetailId(id)}
+                  />
+                ))
+              )}
             </section>
           ))}
         </div>
@@ -1046,8 +1202,8 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
       {/* Selection bar */}
       {selectedFiles.length > 0 && (
         <div className="sticky bottom-4 z-20">
-          <div className="mx-auto flex max-w-4xl flex-wrap items-center gap-3 rounded-xl border border-indigo-300 bg-white px-4 py-3 shadow-lg">
-            <div className="flex-1 min-w-[200px]">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 rounded-xl border border-indigo-300 bg-white px-4 py-3 shadow-lg">
+            <div className="flex-1 min-w-[180px]">
               <div className="text-sm font-semibold text-[#001f3f]">
                 {selectedFiles.length} file{selectedFiles.length === 1 ? "" : "s"} selected
               </div>
@@ -1062,6 +1218,37 @@ export function CollectorUploadsSorter({ role, refreshKey = 0, onOpenRecord, onR
                 )}
               </div>
             </div>
+            {hints.size > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-emerald-50 px-2 py-1 text-xs text-emerald-900">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                {hints.size} file{hints.size === 1 ? "" : "s"} could go with {selectedFiles.length === 1 ? "it" : "them"} (highlighted)
+                <Button size="sm" variant="outline" className="h-6 px-2 text-[11px] bg-white" onClick={() => setSortBy("match")} disabled={sortBy === "match"}>
+                  Show first
+                </Button>
+                <Button size="sm" variant="outline" className="h-6 px-2 text-[11px] bg-white" onClick={tickMatches}>
+                  Tick them too
+                </Button>
+              </div>
+            ) : (
+              <span className="text-[11px] text-slate-500">No other file matches by number or amount</span>
+            )}
+            <select
+              aria-label="Set the type of the ticked files"
+              className="h-8 rounded-md border bg-white px-2 text-xs text-slate-700"
+              value=""
+              disabled={typeBusy.size > 0}
+              onChange={(e) => {
+                const v = e.target.value as CollectorDocCategory
+                if (v) setFileTypes(selectedFiles, v)
+              }}
+            >
+              <option value="">Set type…</option>
+              {COLLECTOR_DOC_CATEGORIES.map((c) => (
+                <option key={c.key} value={c.key}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
             <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())}>
               <X className="h-4 w-4 mr-1" /> Clear
             </Button>
@@ -1211,6 +1398,14 @@ function AutoSortView({
   bulkMoving,
   selected,
   readingIds,
+  layout,
+  sortBy,
+  sortDir,
+  onSort,
+  hints,
+  typeBusy,
+  onSetType,
+  onSetTypes,
   onResort,
   onMoveReady,
   onMove,
@@ -1221,6 +1416,14 @@ function AutoSortView({
   onOpenFile,
   onToggle,
 }: {
+  layout: Layout
+  sortBy: FileSortKey
+  sortDir: SortDirection
+  onSort: (key: FileSortKey) => void
+  hints: Map<string, MatchHint>
+  typeBusy: Set<string>
+  onSetType: (file: CollectorUploadFile, category: CollectorDocCategory) => void
+  onSetTypes: (files: CollectorUploadFile[], category: CollectorDocCategory) => void
   loading: boolean
   truncated: boolean
   pendingCount: number
@@ -1245,6 +1448,8 @@ function AutoSortView({
   onOpenFile: (fileId: string) => void
   onToggle: (fileId: string, on?: boolean) => void
 }) {
+  // plain function call, not a hook: this component returns early while loading
+  const voucherSuggestions = attention.filter((f) => suggestedCategory(f) === "check_voucher")
   if (loading) {
     return (
       <div className="flex items-center justify-center py-16 text-slate-500">
@@ -1281,6 +1486,10 @@ function AutoSortView({
               <p className="text-[11px] text-slate-500">
                 Grouped by shared invoice / check / voucher numbers, and by amounts: the check equals the invoice, or the invoice less EWT;
                 one check may pay several invoices. Review each group, add or remove files, then move it.
+              </p>
+              <p className="text-[11px] text-slate-500">
+                <strong className="text-slate-700">To group the rest by hand:</strong> switch to <strong>List</strong> and sort by Amount or
+                Check no.; tick a file and the files that could go with it light up green. Tick them and use Group selected.
               </p>
               {newSinceSort > 0 && (
                 <p className="text-[11px] font-medium text-amber-800">
@@ -1343,7 +1552,33 @@ function AutoSortView({
           readingIds={readingIds}
           onToggle={onToggle}
           onOpen={onOpenFile}
+          layout={layout}
+          sortBy={sortBy}
+          sortDir={sortDir}
+          onSort={onSort}
+          hints={hints}
+          typeBusy={typeBusy}
+          onSetType={onSetType}
         />
+      )}
+      {voucherSuggestions.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          <Sparkles className="h-4 w-4 shrink-0" />
+          <span className="flex-1 min-w-[16rem]">
+            {voucherSuggestions.length} &quot;Other&quot; file{voucherSuggestions.length === 1 ? " shows" : "s show"} a check no. and amounts:{" "}
+            {voucherSuggestions.length === 1 ? "it looks like a commission voucher" : "they look like commission vouchers"} (e.g. an
+            &quot;Agent Commission&quot; sheet).
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="bg-white"
+            disabled={voucherSuggestions.some((f) => typeBusy.has(f.id))}
+            onClick={() => onSetTypes(voucherSuggestions, "check_voucher")}
+          >
+            Set {voucherSuggestions.length === 1 ? "it" : `all ${voucherSuggestions.length}`} to Check Voucher
+          </Button>
+        </div>
       )}
       {attention.length > 0 && (
         <LeftoverSection
@@ -1355,6 +1590,13 @@ function AutoSortView({
           readingIds={readingIds}
           onToggle={onToggle}
           onOpen={onOpenFile}
+          layout={layout}
+          sortBy={sortBy}
+          sortDir={sortDir}
+          onSort={onSort}
+          hints={hints}
+          typeBusy={typeBusy}
+          onSetType={onSetType}
         />
       )}
     </div>
@@ -1518,6 +1760,13 @@ function LeftoverSection({
   readingIds,
   onToggle,
   onOpen,
+  layout,
+  sortBy,
+  sortDir,
+  onSort,
+  hints,
+  typeBusy,
+  onSetType,
 }: {
   title: string
   hint: string
@@ -1527,6 +1776,13 @@ function LeftoverSection({
   readingIds: Set<string>
   onToggle: (fileId: string, on?: boolean) => void
   onOpen: (fileId: string) => void
+  layout: Layout
+  sortBy: FileSortKey
+  sortDir: SortDirection
+  onSort: (key: FileSortKey) => void
+  hints: Map<string, MatchHint>
+  typeBusy: Set<string>
+  onSetType: (file: CollectorUploadFile, category: CollectorDocCategory) => void
 }) {
   const byDeveloper = new Map<string, { name: string | null; files: CollectorUploadFile[] }>()
   for (const f of files) {
@@ -1540,7 +1796,22 @@ function LeftoverSection({
         <h3 className={`font-bold ${tone === "amber" ? "text-amber-900" : "text-[#001f3f]"}`}>{title}</h3>
         <p className="text-[11px] text-slate-500">{hint}</p>
       </div>
-      {Array.from(byDeveloper.entries()).map(([key, dev]) => (
+      {layout === "list" ? (
+        <MatchTable
+          files={files}
+          selected={selected}
+          hints={hints}
+          readingIds={readingIds}
+          typeBusy={typeBusy}
+          sortBy={sortBy}
+          sortDir={sortDir}
+          onSort={onSort}
+          onToggle={onToggle}
+          onOpen={onOpen}
+          onSetType={onSetType}
+        />
+      ) : (
+      Array.from(byDeveloper.entries()).map(([key, dev]) => (
         <Card key={key}>
           <CardContent className="p-3 space-y-2">
             <div className="text-sm font-semibold text-slate-900">
@@ -1552,6 +1823,7 @@ function LeftoverSection({
                   key={f.id}
                   file={f}
                   selected={selected.has(f.id)}
+                  hint={hints.get(f.id)}
                   reading={readingIds.has(f.id)}
                   onToggle={(on) => onToggle(f.id, on)}
                   onOpen={() => onOpen(f.id)}
@@ -1560,7 +1832,8 @@ function LeftoverSection({
             </div>
           </CardContent>
         </Card>
-      ))}
+      ))
+      )}
     </section>
   )
 }
@@ -1603,6 +1876,7 @@ function BatchCard({
   batch,
   note,
   selected,
+  hints,
   readingIds,
   onToggle,
   onToggleAll,
@@ -1611,6 +1885,7 @@ function BatchCard({
   batch: BatchGroup
   note?: string
   selected: Set<string>
+  hints: Map<string, MatchHint>
   readingIds: Set<string>
   onToggle: (fileId: string, on?: boolean) => void
   onToggleAll: () => void
@@ -1659,6 +1934,7 @@ function BatchCard({
               key={f.id}
               file={f}
               selected={selected.has(f.id)}
+              hint={hints.get(f.id)}
               reading={readingIds.has(f.id)}
               onToggle={(on) => onToggle(f.id, on)}
               onOpen={() => onOpen(f.id)}
@@ -1673,12 +1949,14 @@ function BatchCard({
 function FileTile({
   file,
   selected,
+  hint,
   reading,
   onToggle,
   onOpen,
 }: {
   file: CollectorUploadFile
   selected: boolean
+  hint?: MatchHint
   reading: boolean
   onToggle: (on: boolean) => void
   onOpen: () => void
@@ -1688,7 +1966,13 @@ function FileTile({
   return (
     <div
       className={`relative overflow-hidden rounded-lg border bg-white transition ${
-        selected ? "ring-2 ring-indigo-500 border-indigo-400" : grouped ? "opacity-75" : "hover:shadow-sm"
+        selected
+          ? "ring-2 ring-indigo-500 border-indigo-400"
+          : hint
+            ? "ring-2 ring-emerald-500 border-emerald-400"
+            : grouped
+              ? "opacity-75"
+              : "hover:shadow-sm"
       }`}
     >
       <button type="button" onClick={onOpen} className="block w-full" title="Open the file">
@@ -1719,7 +2003,175 @@ function FileTile({
           {manilaTime(file.created_at)}
           {file.document_date ? ` · Doc ${file.document_date}` : ""}
         </div>
+        {hint && (
+          <div className={`flex items-start gap-1 text-[10px] font-medium ${hint.strong ? "text-emerald-700" : "text-emerald-800"}`}>
+            <CheckCircle2 className="h-3 w-3 mt-px shrink-0" />
+            <span>{hint.text}</span>
+          </div>
+        )}
       </button>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// List: numbers and amounts side by side, sortable by column
+// ---------------------------------------------------------------------------
+
+function MatchTable({
+  files,
+  selected,
+  hints,
+  readingIds,
+  typeBusy,
+  sortBy,
+  sortDir,
+  onSort,
+  onToggle,
+  onOpen,
+  onSetType,
+}: {
+  files: CollectorUploadFile[]
+  selected: Set<string>
+  hints: Map<string, MatchHint>
+  readingIds: Set<string>
+  typeBusy: Set<string>
+  sortBy: FileSortKey
+  sortDir: SortDirection
+  onSort: (key: FileSortKey) => void
+  onToggle: (fileId: string, on?: boolean) => void
+  onOpen: (fileId: string) => void
+  onSetType: (file: CollectorUploadFile, category: CollectorDocCategory) => void
+}) {
+  const developers = new Set(files.map(developerOf))
+  const showMatch = hints.size > 0
+  const head = (key: FileSortKey | null, label: string, className = "") => (
+    <th className={`px-2 py-2 font-semibold ${className}`}>
+      {key ? (
+        <button
+          type="button"
+          onClick={() => onSort(key)}
+          className={`inline-flex items-center gap-1 hover:text-slate-900 ${sortBy === key ? "text-slate-900" : ""}`}
+          title={`Sort by ${label}`}
+        >
+          {label}
+          {sortBy === key ? sortDir === "asc" ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" /> : <ArrowUpDown className="h-3 w-3 opacity-40" />}
+        </button>
+      ) : (
+        label
+      )}
+    </th>
+  )
+  const cell = (v: string | null | undefined) => (v ? v : <span className="text-slate-300">—</span>)
+
+  return (
+    <div className="overflow-x-auto rounded-lg border bg-white">
+      <table className="w-full text-xs">
+        <thead className="bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500">
+          <tr>
+            <th className="w-8 px-2 py-2" />
+            <th className="px-2 py-2 font-semibold">File</th>
+            {head("type", "Type")}
+            {developers.size > 1 && head(null, "Developer")}
+            {head("invoice_no", "Invoice no.")}
+            {head("voucher_no", "Voucher no.")}
+            {head("check_no", "Check no.")}
+            {head(null, "Bank")}
+            {head("amount", "Amount", "text-right")}
+            {head("date", "Doc date")}
+            {head("uploaded", "Uploaded")}
+            {showMatch && head("match", "Goes with ticked?")}
+          </tr>
+        </thead>
+        <tbody className="divide-y">
+          {files.map((f) => {
+            const grouped = Boolean(f.group_id)
+            const on = selected.has(f.id)
+            const hint = hints.get(f.id)
+            const amount = primaryAmount(f)
+            const sub =
+              f.doc_category === "check_voucher" && (f.gross_amount !== null || f.withholding_tax !== null)
+                ? [f.gross_amount !== null ? `Gross ${formatPeso(f.gross_amount)}` : null, f.withholding_tax !== null ? `EWT ${formatPeso(f.withholding_tax)}` : null]
+                    .filter(Boolean)
+                    .join(" · ")
+                : null
+            const sortable = Boolean(getCategoryInfo(f.doc_category)?.txColumn)
+            return (
+              <tr
+                key={f.id}
+                onClick={(e) => {
+                  if (grouped || (e.target as HTMLElement).closest("button,select,input,a,label")) return
+                  onToggle(f.id)
+                }}
+                className={`${grouped ? "opacity-60" : "cursor-pointer"} ${
+                  on ? "bg-indigo-50" : hint ? (hint.strong ? "bg-emerald-50" : "bg-emerald-50/60") : "hover:bg-slate-50"
+                }`}
+              >
+                <td className="px-2 py-1.5">
+                  {grouped ? (
+                    <Link2 className="h-3.5 w-3.5 text-teal-600" aria-label="Grouped" />
+                  ) : (
+                    <Checkbox checked={on} onCheckedChange={(v) => onToggle(f.id, Boolean(v))} aria-label={`Select ${f.file_name}`} />
+                  )}
+                </td>
+                <td className="px-2 py-1.5">
+                  <button type="button" onClick={() => onOpen(f.id)} className="block h-10 w-12 overflow-hidden rounded border" title={`Open ${f.file_name}`}>
+                    <FileThumb file={f} size="sm" />
+                  </button>
+                </td>
+                <td className="px-2 py-1.5">
+                  <div className="flex items-center gap-1.5">
+                    {grouped ? (
+                      <CategoryBadge category={f.doc_category} />
+                    ) : (
+                      <select
+                        aria-label={`Type of ${f.file_name}`}
+                        value={f.doc_category || ""}
+                        disabled={typeBusy.has(f.id)}
+                        onChange={(e) => e.target.value && onSetType(f, e.target.value as CollectorDocCategory)}
+                        className={`h-7 rounded-md border px-1.5 text-xs ${sortable ? "bg-white" : "border-rose-300 bg-rose-50 text-rose-900"}`}
+                      >
+                        {!f.doc_category && <option value="">What is this?</option>}
+                        {COLLECTOR_DOC_CATEGORIES.map((c) => (
+                          <option key={c.key} value={c.key}>
+                            {c.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <ReadStatusChip file={f} reading={readingIds.has(f.id)} />
+                  </div>
+                </td>
+                {developers.size > 1 && <td className="px-2 py-1.5 max-w-[160px] truncate">{f.developer_name || "—"}</td>}
+                <td className="px-2 py-1.5 font-mono">{cell(invoiceNumberOf(f))}</td>
+                <td className="px-2 py-1.5 font-mono">{cell(voucherNumberOf(f))}</td>
+                <td className="px-2 py-1.5 font-mono">{cell(f.check_number)}</td>
+                <td className="px-2 py-1.5">{cell(f.check_bank || f.deposit_bank)}</td>
+                <td className="px-2 py-1.5 text-right">
+                  <div className="font-semibold tabular-nums text-slate-900">{amount !== null ? formatPeso(amount) : <span className="text-slate-300">—</span>}</div>
+                  {sub && <div className="text-[10px] text-slate-500">{sub}</div>}
+                </td>
+                <td className="px-2 py-1.5 whitespace-nowrap">{cell(documentDateOf(f))}</td>
+                <td className="px-2 py-1.5 whitespace-nowrap text-slate-500">
+                  {f.batch_date ? `${f.batch_date.slice(5)} ` : ""}
+                  {manilaTime(f.created_at)}
+                  <div className="text-[10px] truncate max-w-[110px]">{f.collector_name || ""}</div>
+                </td>
+                {showMatch && (
+                  <td className="px-2 py-1.5">
+                    {hint ? (
+                      <span className="inline-flex items-start gap-1 font-medium text-emerald-800">
+                        <CheckCircle2 className="h-3.5 w-3.5 mt-px shrink-0" />
+                        {hint.text}
+                      </span>
+                    ) : null}
+                  </td>
+                )}
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
     </div>
   )
 }

@@ -836,7 +836,20 @@ export function GroupFilesDialog({ files, role, noteFor, onClose, onFileChanged,
                     }`}
                   >
                     {c.level === "ok" ? <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 shrink-0" /> : <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />}
-                    {c.text}
+                    <span className="flex-1">
+                      {c.text}
+                      {c.fix && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="ml-2 h-6 px-2 text-xs bg-white"
+                          onClick={() => setField(c.fix!.field, c.fix!.value)}
+                        >
+                          {c.fix.label}
+                        </Button>
+                      )}
+                    </span>
                   </div>
                 ))}
               </div>

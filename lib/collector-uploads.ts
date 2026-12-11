@@ -107,7 +107,8 @@ export function categoryFromDocumentType(label: string | null | undefined): Coll
   const s = (label || "").toLowerCase()
   if (!s) return "other"
   if (s.includes("2307") || s.includes("creditable") || s.includes("withheld at source")) return "doc_2307"
-  if (s.includes("voucher")) return "check_voucher"
+  if (s.includes("voucher") || s.includes("commission") || s.includes("remittance") || s.includes("payment advice") || s.includes("disbursement"))
+    return "check_voucher"
   if (s.includes("deposit") || s.includes("validation")) return "deposit_slip"
   if (s.includes("invoice") || s.includes("receipt") || s.includes("billing")) return "invoice"
   if (/\b(check|cheque)\b/.test(s)) return "cheque"
@@ -406,8 +407,8 @@ export function buildCollectorReadPrompt(input: {
   return `You are a Philippine real estate accounting document reader for Leuterio Realty & Brokerage (the broker).
 A Leuterio collector photographed / uploaded this file while collecting commission from a real estate developer.${developerLine}
 It is usually ONE of these documents:
-- Sales Invoice (also an Official / Acknowledgement / Collection Receipt) issued BY Leuterio Realty & Brokerage TO the developer for the commission: Leuterio letterhead, invoice no., date, "sold to" / customer = the developer, particulars (often buyer, project, unit), VATable sales, VAT, total amount due.
-- Check Voucher (also called disbursement / payment voucher) issued BY the developer when paying Leuterio: the developer's letterhead, voucher no., date, payee = Leuterio Realty & Brokerage, particulars (often invoice numbers, buyers, units), gross amount, less withholding tax (EWT), net amount, and the check details (bank, check no., date, amount). The check itself is often in the same photo.
+- Sales Invoice / Service Invoice (also an Official / Acknowledgement / Collection Receipt) issued BY Leuterio Realty & Brokerage TO the developer for the commission: Leuterio letterhead, invoice no., date, "sold to" / customer = the developer, particulars (often buyer, project, unit), VATable sales, VAT, less withholding tax, total amount due. Read amounts with their centavos exactly as written (e.g. 1,326.66, not 1326).
+- Check Voucher (also called disbursement / payment voucher, commission voucher, "Agent Commission" statement, remittance / payment advice) issued BY the developer when paying Leuterio: the developer's letterhead or form, voucher no. (if any), date, payee / broker / agent = Leuterio Realty & Brokerage or its agent, particulars (often invoice numbers, buyers, projects, units, payment references), gross amount, less withholding tax (EWT), net amount, and the check details (bank, check no., date, amount). The check itself is often in the same photo. An "Agent Commission" sheet that lists references, amounts and a check number IS a Check Voucher, not Other.
 - Check: the developer's check payable to Leuterio Realty & Brokerage: bank, check no., date, amount.
 - Deposit Slip: the deposit of the check(s) into Leuterio's bank account: bank, account name / number, date, amount, check no.(s), machine validation / transaction number. Any bank, printed or handwritten.
 - BIR 2307 (Certificate of Creditable Tax Withheld at Source): payor = the developer, payee = Leuterio; ATC, income payment, tax withheld.
@@ -492,6 +493,31 @@ function isLeuterioName(name: string | null): boolean {
 }
 
 /** Turns the AI's JSON into a clean reading. */
+/** Shows a check no. and the amounts paid, but nothing of a deposit: a developer's voucher / commission statement. */
+function looksLikeVoucher(f: {
+  check_number: string | null
+  gross_amount: number | null
+  withholding_tax: number | null
+  net_amount: number | null
+  amount: number | null
+  deposit_amount: number | null
+  deposit_bank: string | null
+  deposit_reference: string | null
+}): boolean {
+  const amounts = [f.gross_amount, f.withholding_tax, f.net_amount, f.amount].some((v) => v !== null && v !== undefined && Number(v) > 0)
+  return Boolean(f.check_number) && amounts && f.deposit_amount === null && !f.deposit_bank && !f.deposit_reference
+}
+
+/**
+ * A better type for a file the AI filed as "Other" (or did not sort): a developer's commission statement with a
+ * check no. and amounts is a Check Voucher. Null when there is nothing to suggest.
+ */
+export function suggestedCategory(file: CollectorUploadFile): CollectorDocCategory | null {
+  if (file.status !== "completed" || (file.doc_category && file.doc_category !== "other")) return null
+  if (categoryFromDocumentType(file.document_type) === "check_voucher") return "check_voucher"
+  return looksLikeVoucher(file) ? "check_voucher" : null
+}
+
 export function normalizeCollectorReading(extracted: Record<string, unknown>): CollectorReading {
   const rawFields =
     extracted.fields && typeof extracted.fields === "object" && !Array.isArray(extracted.fields)
@@ -511,7 +537,9 @@ export function normalizeCollectorReading(extracted: Record<string, unknown>): C
   if (fields.payor_tin && fields.payor_tin.replace(/\D/g, "").startsWith(LEUTERIO_TIN_DIGITS)) fields.payor_tin = null
 
   const documentType = toStringOrNull(extracted.document_type, 80)
-  const category = categoryFromDocumentType(documentType)
+  let category = categoryFromDocumentType(documentType)
+  // A developer's commission statement / payment advice the AI called "Other": it shows the check no. and amounts
+  if (category === "other" && looksLikeVoucher(fields)) category = "check_voucher"
 
   // Fill the main amount from the category's natural amount when the AI left it empty
   if (fields.amount === null) {
@@ -834,6 +862,8 @@ export interface AmountSummary {
   voucherGross: number | null
   /** EWT stated on the check voucher(s), else on the 2307(s) */
   knownEwt: number | null
+  /** "Less: withholding tax" written on the invoice(s) */
+  invoiceEwt: number | null
 }
 
 /** Sums the amounts of distinct documents: files with the same number (or no number) are the same document. */
@@ -876,10 +906,11 @@ export function summarizeAmounts(files: CollectorUploadFile[]): AmountSummary {
   const chq =
     fromCheques.total !== null
       ? fromCheques
-      : distinctSum(vouchers, (f) => normalizeDocNumber(f.check_number) || voucherKey(f), (f) => f.check_amount ?? f.net_amount ?? f.amount)
+      : distinctSum(vouchers, (f) => normalizeDocNumber(f.check_number) || voucherKey(f), (f) => f.net_amount ?? f.check_amount ?? f.amount)
   const gross = distinctSum(vouchers, voucherKey, (f) => f.gross_amount)
   const voucherEwt = distinctSum(vouchers, voucherKey, (f) => f.withholding_tax)
   const ewt2307 = distinctSum(forms2307, () => null, (f) => f.withholding_tax ?? f.amount)
+  const invEwt = distinctSum(invoices, (f) => normalizeDocNumber(f.invoice_number || f.reference_number), (f) => f.withholding_tax)
 
   return {
     invoiceTotal: inv.total,
@@ -889,6 +920,7 @@ export function summarizeAmounts(files: CollectorUploadFile[]): AmountSummary {
     deposit: depositTotal(byCategory(files, "deposit_slip")),
     voucherGross: gross.total,
     knownEwt: voucherEwt.total ?? ewt2307.total,
+    invoiceEwt: invEwt.total,
   }
 }
 
@@ -898,9 +930,15 @@ export function summarizeAmounts(files: CollectorUploadFile[]): AmountSummary {
 export const EWT_RATES = [0.1, 0.15, 0.05, 0.02, 0.01] as const
 const VAT_DIVISOR = 1.12
 
+/** An invoice and a check this close (in pesos) are probably the same amount with the centavos misread. */
+export const NEAR_AMOUNT = 2
+
 export interface PaymentExplanation {
-  /** exact: paid the invoice total · known: less the EWT on the voucher / 2307 · rate: less a standard EWT rate */
-  kind: "exact" | "known" | "rate"
+  /**
+   * exact: paid the invoice total · known: less the EWT on the voucher / 2307 · invoice_ewt: less the EWT written on
+   * the invoice · rate: less a standard EWT rate · near: within ₱2 (centavos probably misread)
+   */
+  kind: "exact" | "known" | "invoice_ewt" | "rate" | "near"
   /** invoice total less the amount paid */
   ewt: number
   rate: number | null
@@ -915,7 +953,15 @@ export interface PaymentExplanation {
 export function explainPayment(
   invoiceTotal: number | null,
   paid: number | null,
-  opts: { knownEwt?: number | null; tolerance?: number; paidLabel?: string; rates?: readonly number[] } = {}
+  opts: {
+    knownEwt?: number | null
+    invoiceEwt?: number | null
+    tolerance?: number
+    paidLabel?: string
+    rates?: readonly number[]
+    /** also accept amounts this many pesos apart (kind "near") */
+    near?: number
+  } = {}
 ): PaymentExplanation | null {
   const tol = opts.tolerance ?? 0.1
   const label = opts.paidLabel || "check"
@@ -924,7 +970,27 @@ export function explainPayment(
   if (Math.abs(diff) <= tol) {
     return { kind: "exact", ewt: 0, rate: null, netOfVat: false, text: `Invoice ${formatPeso(invoiceTotal)} = ${label} ${formatPeso(paid)}` }
   }
-  if (diff < 0) return null
+  const near = () =>
+    opts.near && Math.abs(diff) <= opts.near
+      ? {
+          kind: "near" as const,
+          ewt: 0,
+          rate: null,
+          netOfVat: false,
+          text: `Invoice ${formatPeso(invoiceTotal)} ≈ ${label} ${formatPeso(paid)} (${formatPeso(Math.abs(diff))} apart: centavos probably misread)`,
+        }
+      : null
+  if (diff < 0) return near()
+  const invEwt = positive(opts.invoiceEwt)
+  if (invEwt !== null && Math.abs(diff - invEwt) <= Math.max(tol, 1)) {
+    return {
+      kind: "invoice_ewt",
+      ewt: diff,
+      rate: null,
+      netOfVat: false,
+      text: `Invoice ${formatPeso(invoiceTotal)} less its EWT ${formatPeso(invEwt)} = ${label} ${formatPeso(paid)}`,
+    }
+  }
   const known = positive(opts.knownEwt)
   if (known !== null && Math.abs(diff - known) <= tol) {
     return {
@@ -949,7 +1015,7 @@ export function explainPayment(
       }
     }
   }
-  return null
+  return near()
 }
 
 /** Why a set of files belongs together: shared numbers, and how the amounts add up. */
@@ -969,6 +1035,8 @@ export function explainGroup(files: CollectorUploadFile[]): string[] {
   const payment = s.paid ?? s.deposit
   const pay = explainPayment(s.invoiceTotal, payment, {
     knownEwt: s.knownEwt,
+    invoiceEwt: s.invoiceEwt,
+    near: s.invoiceCount === 1 ? NEAR_AMOUNT : undefined,
     tolerance: tol,
     paidLabel: s.paid !== null ? (s.chequeCount > 1 ? `the ${s.chequeCount} checks` : "check") : "deposit",
   })
@@ -981,6 +1049,214 @@ export function explainGroup(files: CollectorUploadFile[]): string[] {
   const ewt = positive(s.knownEwt !== null && byCategory(files, "check_voucher").length > 0 ? s.knownEwt : pay?.ewt)
   if (tax2307 !== null && ewt !== null && Math.abs(tax2307 - ewt) <= 0.1) add(`2307 tax withheld ${formatPeso(tax2307)} = EWT`)
   return reasons.slice(0, 8)
+}
+
+// ---- matching by hand: sort files, and show what could go with a selection ---------
+
+/** The amount that identifies a file: an invoice's total, a check's amount, a voucher's net, a deposit, a 2307's tax. */
+export function primaryAmount(f: CollectorUploadFile): number | null {
+  switch (f.doc_category) {
+    case "invoice":
+      return positive(f.gross_amount ?? f.amount)
+    case "cheque":
+      return positive(f.check_amount ?? f.amount)
+    case "check_voucher":
+      return positive(f.check_amount ?? f.net_amount ?? f.amount)
+    case "deposit_slip":
+      return positive(f.deposit_amount ?? f.amount)
+    case "doc_2307":
+      return positive(f.withholding_tax ?? f.amount)
+    default:
+      return positive(f.amount ?? f.check_amount ?? f.deposit_amount ?? f.gross_amount ?? f.net_amount)
+  }
+}
+
+/** The invoice no. a file carries (its own, or the first one a voucher lists). */
+export function invoiceNumberOf(f: CollectorUploadFile): string | null {
+  if (f.invoice_number) return f.invoice_number
+  if (f.doc_category === "invoice") return f.reference_number
+  const listed = (f.line_items || []).find((i) => i.invoice_number)?.invoice_number
+  return listed || (f.related_numbers || []).find((r) => /invoice|\bor\b|receipt/i.test(r.label || ""))?.value || null
+}
+
+export function voucherNumberOf(f: CollectorUploadFile): string | null {
+  return f.voucher_number || (f.doc_category === "check_voucher" ? f.reference_number : null)
+}
+
+/** The date printed on the document (invoice / check / deposit date). */
+export function documentDateOf(f: CollectorUploadFile): string | null {
+  return f.document_date || f.check_date || f.deposit_date || null
+}
+
+export interface MatchHint {
+  /** a shared document number (otherwise an amount relation) */
+  strong: boolean
+  text: string
+}
+
+function ewtWords(e: PaymentExplanation): string {
+  if (e.kind === "known") return "less the voucher's EWT"
+  if (e.kind === "invoice_ewt") return "less the invoice's EWT"
+  if (e.kind === "rate") return `less ${Math.round((e.rate || 0) * 100)}% EWT${e.netOfVat ? " (net of VAT)" : ""}`
+  return "equal"
+}
+
+/**
+ * For files the user ticked, which other pending files of the same developer could belong with them, and why:
+ * a shared number, a check that pays the ticked invoice(s) (less EWT), an invoice that completes the ticked check,
+ * a deposit of the same amount, a 2307 for the EWT, or simply the same amount.
+ */
+export function matchHintsForSelection(selected: CollectorUploadFile[], candidates: CollectorUploadFile[]): Map<string, MatchHint> {
+  const hints = new Map<string, MatchHint>()
+  if (selected.length === 0) return hints
+  const selectedIds = new Set(selected.map((f) => f.id))
+  const developers = new Set(selected.map(developerKey))
+  const s = summarizeAmounts(selected)
+  const payment = s.paid ?? s.deposit
+  const paymentLabel = s.paid !== null ? "check" : "deposit"
+  const ewt = s.knownEwt ?? explainPayment(s.invoiceTotal, payment, { tolerance: 0.1 + 0.02 * s.invoiceCount })?.ewt ?? null
+
+  for (const f of candidates) {
+    if (selectedIds.has(f.id) || f.group_id || f.is_deleted || !developers.has(developerKey(f))) continue
+    const numberLink = selected.map((sel) => findConnection(f, sel).reasons[0]).find(Boolean)
+    if (numberLink) {
+      hints.set(f.id, { strong: true, text: numberLink })
+      continue
+    }
+    const a = primaryAmount(f)
+    if (a === null) continue
+    const tol = 0.06 + 0.02 * (s.invoiceCount + 1)
+    let text: string | null = null
+    const cat = f.doc_category
+    if (cat === "cheque" || cat === "check_voucher" || cat === "deposit_slip") {
+      if (s.paid !== null && Math.abs(s.paid - a) <= 0.01) text = "Same amount as the ticked check"
+      else if (s.deposit !== null && Math.abs(s.deposit - a) <= 0.01) text = "Same amount as the ticked deposit"
+      else if (s.invoiceTotal !== null) {
+        const e = explainPayment(s.invoiceTotal, a, {
+          knownEwt: s.knownEwt,
+          invoiceEwt: s.invoiceEwt,
+          tolerance: tol,
+          near: s.invoiceCount === 1 ? NEAR_AMOUNT : undefined,
+        })
+        if (e)
+          text =
+            e.kind === "exact"
+              ? "Same amount as the ticked invoice total"
+              : e.kind === "near"
+                ? `≈ the ticked invoice (${formatPeso(Math.abs(s.invoiceTotal - a))} apart)`
+                : `Ticked invoice${s.invoiceCount > 1 ? "s" : ""} ${ewtWords(e)} = this`
+      }
+    } else if (cat === "invoice" && payment !== null) {
+      const total = round2((s.invoiceTotal ?? 0) + a)
+      const withOthers = s.invoiceTotal !== null ? "With the ticked invoices, " : "This invoice "
+      if (s.voucherGross !== null && Math.abs(total - s.voucherGross) <= tol) {
+        text = `${withOthers}${s.invoiceTotal !== null ? "they add" : "adds"} up to the voucher's gross`
+      } else {
+        const invoiceEwt = (s.invoiceEwt ?? 0) + (positive(f.withholding_tax) ?? 0) || null
+        const e = explainPayment(total, payment, {
+          knownEwt: s.knownEwt,
+          invoiceEwt,
+          tolerance: tol,
+          near: s.invoiceTotal === null ? NEAR_AMOUNT : undefined,
+        })
+        if (e)
+          text =
+            e.kind === "near"
+              ? `≈ the ${paymentLabel} (${formatPeso(Math.abs(total - payment))} apart)`
+              : e.kind === "exact"
+                ? s.invoiceTotal !== null
+                  ? `With the ticked invoices, they add up to the ${paymentLabel}`
+                  : `Same amount as the ticked ${paymentLabel}`
+                : `${withOthers}${ewtWords(e)} = the ${paymentLabel}`
+      }
+    } else if (cat === "doc_2307" && ewt !== null && ewt > 0 && Math.abs(ewt - a) <= 0.1) {
+      text = "Tax withheld = the EWT"
+    }
+    if (!text) {
+      const same = selected.find((sel) => {
+        const b = primaryAmount(sel)
+        return b !== null && Math.abs(a - b) <= 0.01
+      })
+      if (same) text = `Same amount ${formatPeso(a)}`
+    }
+    if (text) hints.set(f.id, { strong: false, text })
+  }
+  return hints
+}
+
+export type FileSortKey = "type" | "amount" | "check_no" | "invoice_no" | "voucher_no" | "date" | "uploaded" | "match"
+export type SortDirection = "asc" | "desc"
+
+export const FILE_SORT_OPTIONS: Array<{ key: FileSortKey; label: string }> = [
+  { key: "type", label: "Type" },
+  { key: "amount", label: "Amount" },
+  { key: "check_no", label: "Check no." },
+  { key: "invoice_no", label: "Invoice no." },
+  { key: "voucher_no", label: "Voucher no." },
+  { key: "date", label: "Document date" },
+  { key: "uploaded", label: "Upload time" },
+  { key: "match", label: "Matches for ticked files" },
+]
+
+/** Compares document numbers so that 0012 < 112 < 1000 and "CV-9" < "CV-10". */
+function compareDocNumbers(a: string, b: string): number {
+  const na = String(a).toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/^0+(?=\d)/, "")
+  const nb = String(b).toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/^0+(?=\d)/, "")
+  if (/^\d+$/.test(na) && /^\d+$/.test(nb)) return na.length - nb.length || (na < nb ? -1 : na > nb ? 1 : 0)
+  return na.localeCompare(nb, undefined, { numeric: true })
+}
+
+/** Sorts files by one column; empty values always go last. "match" puts files that match the ticked ones first. */
+export function sortFiles(
+  files: CollectorUploadFile[],
+  key: FileSortKey,
+  dir: SortDirection = "asc",
+  hints?: Map<string, MatchHint>
+): CollectorUploadFile[] {
+  const sign = dir === "asc" ? 1 : -1
+  const typeOrder = (f: CollectorUploadFile) => getCategoryInfo(f.doc_category)?.order ?? 9
+  const tie = (x: CollectorUploadFile, y: CollectorUploadFile) =>
+    typeOrder(x) - typeOrder(y) || x.created_at.localeCompare(y.created_at) || x.id.localeCompare(y.id)
+  const withEmptyLast = <T,>(get: (f: CollectorUploadFile) => T | null, cmp: (a: T, b: T) => number) => (x: CollectorUploadFile, y: CollectorUploadFile) => {
+    const a = get(x)
+    const b = get(y)
+    if (a === null && b === null) return tie(x, y)
+    if (a === null) return 1
+    if (b === null) return -1
+    return sign * cmp(a, b) || tie(x, y)
+  }
+  let cmp: (x: CollectorUploadFile, y: CollectorUploadFile) => number
+  switch (key) {
+    case "amount":
+      cmp = withEmptyLast(primaryAmount, (a, b) => a - b)
+      break
+    case "check_no":
+      cmp = withEmptyLast((f) => f.check_number || null, compareDocNumbers)
+      break
+    case "invoice_no":
+      cmp = withEmptyLast(invoiceNumberOf, compareDocNumbers)
+      break
+    case "voucher_no":
+      cmp = withEmptyLast(voucherNumberOf, compareDocNumbers)
+      break
+    case "date":
+      cmp = withEmptyLast(documentDateOf, (a, b) => a.localeCompare(b))
+      break
+    case "uploaded":
+      cmp = (x, y) => sign * x.created_at.localeCompare(y.created_at) || x.id.localeCompare(y.id)
+      break
+    case "match": {
+      const rank = (f: CollectorUploadFile) => {
+        const h = hints?.get(f.id)
+        return h ? (h.strong ? 0 : 1) : 2
+      }
+      cmp = (x, y) => rank(x) - rank(y) || tie(x, y)
+      break
+    }
+    default:
+      cmp = (x, y) => sign * (typeOrder(x) - typeOrder(y)) || x.created_at.localeCompare(y.created_at) || x.id.localeCompare(y.id)
+  }
+  return [...files].sort(cmp)
 }
 
 // ---- auto-sort -----------------------------------------------------------------
@@ -1230,21 +1506,26 @@ export function autoSortFiles(files: CollectorUploadFile[]): AutoSortResult {
         const amount = s.paid ?? s.deposit
         if (amount === null) continue
         const paidLabel = s.paid !== null ? "check" : "deposit"
-        const max = Math.max(s.voucherGross ?? 0, amount / (1 - Math.max(...EWT_RATES))) + 1
+        const max = Math.max(s.voucherGross ?? 0, amount / (1 - Math.max(...EWT_RATES))) + NEAR_AMOUNT
         const pool = invoiceOnly.filter((c) => compGap(pay, c) <= AMOUNT_LINK_MAX_DAYS && sum(c).invoiceTotal! <= max)
         const test = (total: number, items: Comp[]) => {
           const tol = 0.06 + 0.02 * items.length
           let score: number | null = null
           if (s.voucherGross !== null && Math.abs(total - s.voucherGross) <= tol) score = 95
           else {
+            const invoiceEwt = summarizeAmounts(items.flatMap((c) => c.files)).invoiceEwt
             const e = explainPayment(total, amount, {
               knownEwt: s.knownEwt,
+              invoiceEwt,
               tolerance: tol,
               paidLabel,
               rates: items.length > 1 ? MULTI_INVOICE_RATES : EWT_RATES,
+              near: items.length === 1 ? NEAR_AMOUNT : undefined,
             })
+            const ruleScore =
+              e?.kind === "known" ? 92 : e?.kind === "exact" ? 90 : e?.kind === "invoice_ewt" ? 86 : e?.kind === "near" ? 72 : e?.rate === 0.1 || e?.rate === 0.15 ? 80 : 70
             // a voucher whose gross does not match these invoices probably pays others too
-            if (e) score = (e.kind === "known" ? 92 : e.kind === "exact" ? 90 : e.rate === 0.1 || e.rate === 0.15 ? 80 : 70) - (s.voucherGross !== null ? 10 : 0)
+            if (e) score = ruleScore - (s.voucherGross !== null && e.kind !== "exact" && e.kind !== "near" ? 10 : 0)
           }
           if (score === null) return null
           return score - 6 * (items.length - 1) - Math.min(10, Math.max(...items.map((i) => compGap(pay, i))) / 3)
@@ -1397,7 +1678,7 @@ export function buildGroupDraft(files: CollectorUploadFile[]): GroupDraft {
   const commission = invoices.length > 0 ? amounts.invoiceTotal : amounts.voucherGross
   const chequeAmount = amounts.paid
   // EWT: as stated on the voucher / 2307, else worked out when the invoice less a standard rate equals the check
-  let withholding = amounts.knownEwt
+  let withholding = amounts.knownEwt ?? amounts.invoiceEwt
   let remarks = ""
   if (withholding === null) {
     const e = explainPayment(commission, chequeAmount ?? amounts.deposit, { tolerance: 0.06 + 0.02 * Math.max(1, amounts.invoiceCount) })
@@ -1436,9 +1717,14 @@ export function parseMoney(value: string | null | undefined): number | null {
 export interface GroupCheck {
   level: "ok" | "warn"
   text: string
+  /** a one-click correction offered with the warning */
+  fix?: { field: GroupDraftField; value: string; label: string }
 }
 
-/** Amount checks shown while reviewing a group (they never block saving). */
+/**
+ * Amount checks shown while reviewing a group (they never block saving). Cheque Verification expects the invoice
+ * amount to equal the check (Leuterio invoices are written for the amount received, after EWT).
+ */
 export function checkGroupDraft(draft: GroupDraft, files: CollectorUploadFile[]): GroupCheck[] {
   const checks: GroupCheck[] = []
   const commission = parseMoney(draft.commission_amount)
@@ -1453,19 +1739,37 @@ export function checkGroupDraft(draft: GroupDraft, files: CollectorUploadFile[])
         : { level: "warn", text: `Check ${formatPeso(cheque)} and deposit ${formatPeso(deposit)} differ by ${formatPeso(Math.abs(cheque - deposit))}` }
     )
   }
-  if (commission !== null && cheque !== null) {
-    const expected = Math.round((commission - ewt) * 100) / 100
-    checks.push(
-      Math.abs(expected - cheque) <= 1
-        ? {
-            level: "ok",
-            text: ewt > 0 ? `Invoice ${formatPeso(commission)} less EWT ${formatPeso(ewt)} = check ${formatPeso(cheque)}` : `Invoice and check match (${formatPeso(cheque)})`,
-          }
-        : {
-            level: "warn",
-            text: `Invoice ${formatPeso(commission)}${ewt > 0 ? ` less EWT ${formatPeso(ewt)}` : ""} is ${formatPeso(expected)}, but the check is ${formatPeso(cheque)}`,
-          }
-    )
+  const paid = cheque ?? deposit
+  const paidLabel = cheque !== null ? "check" : "deposit"
+  if (commission !== null && paid !== null) {
+    const diff = round2(commission - paid)
+    // with no invoice in the group the commission amount comes from the voucher's gross
+    const hasInvoice = files.some((f) => f.doc_category === "invoice")
+    const what = hasInvoice ? "Invoice" : "Voucher gross"
+    const field = hasInvoice ? "invoice amount" : "commission amount"
+    const useAmount = { field: "commission_amount" as GroupDraftField, value: money(paid), label: `Use the ${paidLabel} amount ${formatPeso(paid)}` }
+    if (Math.abs(diff) <= 0.01) {
+      checks.push({ level: "ok", text: `${hasInvoice ? "Invoice" : "Commission amount"} and ${paidLabel} match (${formatPeso(paid)})` })
+    } else if (Math.abs(diff) <= NEAR_AMOUNT) {
+      checks.push({
+        level: "warn",
+        text: `${what} ${formatPeso(commission)} and ${paidLabel} ${formatPeso(paid)} are ${formatPeso(Math.abs(diff))} apart: the AI probably misread the centavos. Check the ${hasInvoice ? "invoice" : "voucher"} photo.`,
+        fix: useAmount,
+      })
+    } else if (ewt > 0 && Math.abs(diff - ewt) <= 1) {
+      checks.push({
+        level: "warn",
+        text: `${what} ${formatPeso(commission)} is before EWT (${formatPeso(ewt)}); the ${paidLabel} is ${formatPeso(paid)}. Cheque Verification expects the ${field} to equal the ${paidLabel}.`,
+        fix: useAmount,
+      })
+    } else {
+      checks.push({
+        level: "warn",
+        text: `${what} ${formatPeso(commission)} and ${paidLabel} ${formatPeso(paid)} differ by ${formatPeso(Math.abs(diff))}`,
+        // a voucher's gross is often a misread total; an invoice that differs may be in the wrong group, so no shortcut
+        fix: hasInvoice ? undefined : useAmount,
+      })
+    }
   }
 
   const developers = new Set(files.map((f) => developerKey(f)))
@@ -1484,15 +1788,11 @@ export function checkGroupDraft(draft: GroupDraft, files: CollectorUploadFile[])
   return checks
 }
 
-/** Same rule as the rest of Cheque Verification: the check should equal the invoice less EWT, and the deposit the check. */
+/** Same rule as the Review screen of Cheque Verification: the invoice amount should equal the check. */
 export function hasAmountDiscrepancy(draft: GroupDraft): boolean {
   const commission = parseMoney(draft.commission_amount)
   const cheque = parseMoney(draft.cheque_amount)
-  const deposit = parseMoney(draft.deposit_amount)
-  const ewt = parseMoney(draft.withholding_tax) ?? 0
-  if (commission !== null && cheque !== null && Math.abs(commission - ewt - cheque) > 1) return true
-  if (cheque !== null && deposit !== null && Math.abs(cheque - deposit) > 0.01) return true
-  return false
+  return commission !== null && cheque !== null && Math.abs(cheque - commission) > 0.01
 }
 
 /** File URLs per Cheque Verification attachment column. */
