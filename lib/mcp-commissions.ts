@@ -166,11 +166,20 @@ function nameWords(value: unknown): string[] {
     .slice(0, 6)
 }
 
-/** Every search word starts a word of the name ("ana" matches "Ana Reyes", not "Mariana"). */
+/**
+ * Every search word starts a word of the name ("ana" matches "Ana Reyes", not "Mariana").
+ * Names typed without spaces ("AlejandroManalac") match the full search typed in the same order.
+ */
 function nameMatches(value: unknown, words: string[]): boolean {
   if (words.length === 0) return false
-  const text = ` ${normName(value)}`
-  return words.every((w) => text.includes(` ${w}`))
+  const name = normName(value)
+  if (words.every((w) => ` ${name}`.includes(` ${w}`))) return true
+  return words.length > 1 && name.replace(/ /g, "").includes(words.join(""))
+}
+
+/** One key per person however the spaces were typed */
+function personKey(value: unknown): string {
+  return normName(value).replace(/ /g, "")
 }
 
 function anyColumnHasWords(columns: string[], words: string[]): string {
@@ -445,13 +454,13 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
   const vouchers = voucherRes.rows.filter((v) => nameMatches(v.agent_name, words))
   const people = new Map<string, { name: string; roles: Set<string>; report_lines: number; vouchers: number }>()
   const person = (name: string) => {
-    const key = normName(name)
+    const key = personKey(name)
     if (!people.has(key)) people.set(key, { name: clean(name) || "", roles: new Set(), report_lines: 0, vouchers: 0 })
     return people.get(key)!
   }
 
   // Report lines: one per role the person holds on each row
-  const lines: Array<{ sortKey: string; line: ReturnType<typeof reportLine>; netCents: number; shareCents: number }> = []
+  const lines: Array<{ sortKey: string; line: ReturnType<typeof reportLine>; netCents: number; shareCents: number; row: any; role: Role }> = []
   for (const row of rows) {
     const report = reportByUuid.get(row.commission_report_uuid) || null
     if (report?.deleted_at) continue
@@ -462,7 +471,14 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
         (v) => (v.recipient_role || "agent") === r && nameMatches(v.agent_name, nameWords(row[c.name]))
       )
       const line = reportLine(row, r, report, own || null, index)
-      lines.push({ sortKey: String(report?.created_at || row.created_at || ""), line, netCents: toCents(row[c.net]), shareCents: toCents(row[c.share]) })
+      lines.push({
+        sortKey: String(report?.created_at || row.created_at || ""),
+        line,
+        netCents: toCents(row[c.net]),
+        shareCents: toCents(row[c.share]),
+        row,
+        role: r,
+      })
       const p = person(row[c.name])
       p.roles.add(ROLE_LABEL[r])
       p.report_lines++
@@ -511,6 +527,8 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
   }
 
   const matched = [...people.values()].map((p) => ({ name: p.name, as: [...p.roles], report_lines: p.report_lines, vouchers: p.vouchers }))
+  const repeats = findRepeatedLines(lines)
+  const otherNames = await sameSurnameNames(supabase, words, roles, role, people)
   const result: Record<string, any> = {
     search: Object.fromEntries(
       ["name", "role", "developer", "client", "date_from", "date_to"].filter((k) => String(args[k] ?? "").trim()).map((k) => [k, args[k]])
@@ -541,6 +559,14 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
     showing: Math.min(limit, vouchers.length),
     list: vouchers.slice(0, limit).map((v) => voucherOut(v, index)),
   }
+  if (repeats.extra_lines > 0) {
+    result.possible_repeats = repeats
+  }
+  if (otherNames.length > 0) {
+    result.other_names_with_same_surname = otherNames
+    result.other_names_note =
+      "These names share the surname but did not match the search, so they are NOT in the totals above. Some may be the same person under a nickname or misspelling (e.g. Andy for Alejandro). Search them separately and confirm with accounting before adding them together."
+  }
   if (noAmount > 0) {
     result.amounts_note = `${noAmount} of ${lines.length} report lines have no share or net pay computed yet (the rate was not filled in), so the report-line totals leave them out. Gross commission is still shown on each line.`
   }
@@ -549,6 +575,92 @@ async function getAgentCommissions(supabase: SupabaseAdmin, args: Record<string,
   }
   result.note = linkNote(firstVoucher)
   return textResult(result)
+}
+
+/**
+ * Report lines for the same sale, role and amount that appear more than once (often reports generated twice,
+ * minutes apart). Some may be separate payments of the same size, so they are flagged, not removed.
+ */
+function findRepeatedLines(lines: Array<{ line: any; netCents: number; row: any; role: Role }>) {
+  const groups = new Map<string, typeof lines>()
+  for (const l of lines) {
+    const sale = l.row.lrsalesid ? `lr:${l.row.lrsalesid}` : `c:${normName(l.row.client)}|${normName(l.row.developer)}`
+    const key = `${l.role}|${sale}|${toCents(l.row.comm)}|${l.netCents}`
+    const list = groups.get(key) || []
+    list.push(l)
+    groups.set(key, list)
+  }
+  let extraLines = 0
+  let extraCents = 0
+  const found: Array<Record<string, any> & { extra_cents: number }> = []
+  for (const list of groups.values()) {
+    if (list.length < 2) continue
+    const first = list[0]
+    const salesRecords = new Set(list.map((l) => l.row.sales_uuid).filter(Boolean))
+    extraLines += list.length - 1
+    extraCents += (list.length - 1) * first.netCents
+    found.push({
+      client: clean(first.row.client),
+      developer: clean(first.row.developer),
+      role: ROLE_LABEL[first.role],
+      lr_sale_id: first.row.lrsalesid || null,
+      gross_commission: num(first.row.comm),
+      net_pay_each: first.line.net_pay,
+      copies: list.length,
+      sales_records: salesRecords.size,
+      reports: list
+        .map((l) => ({ report_number: l.line.report_number, date: l.line.report_date, status: l.line.report_status }))
+        .sort((a, b) => String(a.date).localeCompare(String(b.date))),
+      extra_cents: (list.length - 1) * first.netCents,
+    })
+  }
+  found.sort((a, b) => b.extra_cents - a.extra_cents)
+  return {
+    extra_lines: extraLines,
+    extra_net_pay: pesos(extraCents),
+    meaning:
+      "The same sale, role, gross commission and net pay appear in more than one report line. extra_net_pay is what the totals would drop by if only one copy of each is real. Copies tied to the same Sales record (sales_records: 1) are most likely the same payment entered twice; copies on different Sales records may be separate payments of the same size. Check before approving.",
+    groups: found.slice(0, 15).map(({ extra_cents, ...g }) => g),
+  }
+}
+
+/** Other names with the searched surname, e.g. "Andy Manalac" when searching "Alejandro Manalac". */
+async function sameSurnameNames(
+  supabase: SupabaseAdmin,
+  words: string[],
+  roles: Role[],
+  role: string,
+  matched: Map<string, unknown>
+): Promise<Array<{ name: string; report_lines: number; vouchers: number }>> {
+  const surname = words[words.length - 1]
+  if (words.length < 2 || !surname || surname.length < 4) return []
+  const nameCols = roles.map((r) => ROLE_COLUMNS[r].name)
+  const [lineRes, voucherRes] = await Promise.all([
+    supabase
+      .from("commission_agent_breakdown")
+      .select(nameCols.join(", "))
+      .is("deleted_at", null)
+      .or(nameCols.map((c) => `${c}.ilike.%${surname}%`).join(","))
+      .limit(3000),
+    (() => {
+      let q: any = supabase.from("commission_vouchers").select("agent_name").eq("is_deleted", false).ilike("agent_name", `%${surname}%`)
+      if (role !== "any") q = q.eq("recipient_role", role)
+      return q.limit(3000)
+    })(),
+  ])
+  if (lineRes.error) throw lineRes.error
+  if (voucherRes.error) throw voucherRes.error
+  const others = new Map<string, { name: string; report_lines: number; vouchers: number }>()
+  const note = (value: unknown, field: "report_lines" | "vouchers") => {
+    if (!personKey(value).includes(surname) || nameMatches(value, words)) return
+    const key = personKey(value)
+    if (matched.has(key)) return
+    if (!others.has(key)) others.set(key, { name: clean(value) || "", report_lines: 0, vouchers: 0 })
+    others.get(key)![field]++
+  }
+  for (const row of (lineRes.data || []) as any[]) for (const c of nameCols) note(row[c], "report_lines")
+  for (const v of (voucherRes.data || []) as any[]) note(v.agent_name, "vouchers")
+  return [...others.values()].sort((a, b) => b.report_lines + b.vouchers - (a.report_lines + a.vouchers)).slice(0, 10)
 }
 
 // ================= track_commission =================
